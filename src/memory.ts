@@ -7,7 +7,7 @@ import {ownedPath} from './tool-paths.js';
 import {topicPattern,compileTopicExpression} from './query.js';
 import {saveMatter,searchMatters,readMatter,type MatterWrite} from './matters.js';
 import {saveAsset,searchAssets,readAsset,type AssetWrite} from './assets.js';
-import {recordEvent,listEvents,usageStats,type Observation} from './observation.js';
+import {recordEvent,listEvents,usageStats,auditKnowledge,type Observation,type AuditOptions} from './observation.js';
 export type DocumentKind='knowledge'|'notebook';
 export type MemoryTopic={name:string;introduction:string|null};
 export type MemoryWrite={id:string;kind:DocumentKind;title:string;topics:string[];introduction:string;body:string;source_ids?:string[]};
@@ -146,6 +146,7 @@ export class MemoryStore {
   recordEvent(event:Observation){return recordEvent(this,event);}
   listEvents(offset=0,filter:Record<string,string>={}){return listEvents(this,offset,filter);}
   usageStats(){return usageStats(this);}
+  auditKnowledge(options:AuditOptions={}){return auditKnowledge(this,options);}
   metric(value:unknown){this.writable();this.db.prepare('INSERT INTO metrics(data) VALUES(?)').run(JSON.stringify(value));}
   close(){this.db.close();}
 }

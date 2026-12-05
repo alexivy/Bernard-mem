@@ -1,0 +1,68 @@
+import {openStore,connectionOptions,observePrompt,posixQuote,cliEntryPath,hookFailureReason,adapterError} from '../runtime.mjs';
+
+const sources=new Set(['startup','resume','clear','compact']);
+
+export function supportsClaudeHook(event){
+  return !!event&&typeof event==='object'&&!Array.isArray(event)&&(
+    event.hook_event_name==='SubagentStart'||
+    event.hook_event_name==='SessionStart'&&sources.has(event.source??'startup')
+  );
+}
+
+export function formatClaudeHookFailure(error){
+  const reason=hookFailureReason(error);
+  return {continue:false,stopReason:reason,systemMessage:reason};
+}
+
+/** Build Claude Code hook output without reading transcript paths, credentials, cwd or root from stdin. */
+export async function prepareClaudeHook(event,options={}){
+  if(!event||typeof event!=='object'||Array.isArray(event))throw adapterError('MEMORY_INVALID_ARGUMENTS','Hook 输入必须是 JSON 对象。');
+  if(!supportsClaudeHook(event))return {output:{},close(){}};
+  const {core,config,store}=await openStore(options,false);
+  try{
+    const bundle=core.assemblePrompt({root:config.root});
+    return {
+      output:{hookSpecificOutput:{hookEventName:event.hook_event_name,additionalContext:bundle.text}},
+      // Called only after the output stream acknowledges the complete JSON line.
+      emitted:()=>observePrompt(store,bundle,{
+        client:'claude',
+        event:event.hook_event_name+(event.hook_event_name==='SessionStart'?':'+(event.source??'startup'):''),
+        session:typeof event.session_id==='string'?event.session_id:undefined
+      }),
+      close:()=>store.close()
+    };
+  }catch(error){store.close();throw error;}
+}
+
+/** Return Claude Code JSON artifacts only. Never discover or edit HOME/config/trust files. */
+export function generateClaudeConfig(options={}){
+  const {root,readOnly}=connectionOptions(options);
+  const section=options.section||'all';
+  if(!['mcp','hooks','all'].includes(section))throw adapterError('MEMORY_CONFIG_SECTION_INVALID','config --section 必须为 mcp、hooks 或 all。');
+  const cli=cliEntryPath();
+  const base=['--root',root,...(readOnly?['--read-only']:[])];
+  const hookCommand=[process.execPath,cli,'hook',...base,'--client','claude'].map(posixQuote).join(' ');
+  const hookEntry={hooks:[{type:'command',command:hookCommand,timeout:10}]};
+  const mcpServers={'bernard-mem':{type:'stdio',command:process.execPath,args:[cli,'mcp',...base,'--client','claude'],
+    env:{BERNARD_MEM_MEMORY_ROOT:root,BERNARD_MEM_READ_ONLY:String(readOnly)}}};
+  const hooks={SessionStart:[hookEntry],SubagentStart:[hookEntry]};
+  // Claude uses separate native MCP (--mcp-config/.mcp.json) and hook settings files.
+  // "all" is a sections export, not a single installable native settings document.
+  const data={...(section!=='hooks'?{mcpServers}:{}),...(section!=='mcp'?{hooks}:{})};
+  return {format:section==='all'?'json-sections':'json',content:JSON.stringify(data,null,2)+'\n',data};
+}
+
+export const claudeHarness={
+  id:'claude',
+  hook:{
+    supports:supportsClaudeHook,
+    prepare:prepareClaudeHook,
+    formatFailure:formatClaudeHookFailure
+  },
+  config:{
+    sections:['mcp','hooks','all'],
+    generate:generateClaudeConfig
+  }
+};
+
+export default claudeHarness;

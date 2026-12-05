@@ -19,23 +19,27 @@ Commands:
   stats                        AI body-read/operation statistics
   events                       Paged observations; --offset N --operation OP --actor ACTOR
                                --client CLIENT --id ID filters
+  audit                        Read-only scan for bloated knowledge candidates (body size / topic count / reads)
+                               --kind knowledge|notebook --min-body-chars N --min-topics N --limit N
   doctor                       Check package prompt and existing store without creating it
   prompt                       Print complete charter + bindings; --format json for manifest
                                Optional --output FILE
   mcp                          Run newline-delimited MCP stdio server
-  hook                         Read one Codex/Claude hook JSON from stdin; --client codex|claude
-                               SessionStart startup/resume/clear/compact and SubagentStart only
-  config --output FILE         Export MCP + hooks sections; --client codex|claude|both
-                               --section mcp|hooks|all (default all)
+  hook                         Read one hook JSON from stdin; --client codex|claude|antigravity
+                               Codex/Claude: SessionStart startup/resume/clear/compact & SubagentStart
+                               Antigravity: SessionStart (inject) & PreInvocation (fail-closed gate)
+  config --output PATH         Export native config or plugin bundle; --client codex|claude|antigravity|both
+                               --section mcp|hooks|all (codex/claude/both) or plugin (antigravity dir)
                                both is a JSON bundle, NOT a native config file
                                Claude: export mcp JSON and hooks settings JSON separately
+                               Antigravity: exports native plugin dir (plugin.json/mcp_config.json/hooks.json)
                                Hook commands use POSIX shell quoting; trust is not enrolled
 
 Options:
   --request-id ID               Stable write receipt ID (call/save); args.request_id wins
   --actor ai|human|system       Access actor (CLI default human; MCP tools always ai)
   --client NAME                Observation/client label (or native config/hook target)
-  --force                      Replace an explicitly selected output file; default refuses overwrite
+  --force                      Replace an explicitly selected output target; default refuses overwrite
   --help, -h                   Show help without opening memory or requiring a build
 
 GUI workflow: export ID --entity knowledge --output note.json -> edit in your GUI editor
@@ -45,14 +49,15 @@ PostCompact output is not assumed injectable; use native SessionStart source=com
 Write fallback request IDs from MCP are connection-local; retain explicit IDs across reconnects.
 Exit codes: 0 success; 1 operational/build/I/O failure; 2 invalid input; 3 read-only;
             4 missing store/entity/file. Errors are JSON on stderr, MCP errors stay on stdout.
-Hook failure: stdout continue:false is a native stop request; exit 0 means envelope delivered,
-              NOT prompt loaded or permission to continue. Failed delivery exits nonzero.
+Hook failure: stdout stop envelope (Codex/Claude continue:false; Antigravity terminationBehavior:terminate);
+              exit 0 means envelope delivered, NOT prompt loaded. Failed delivery exits nonzero.
 `;
 
 const common=['root','read-only','help'];
 const allowed={
   init:[],call:['file','request-id','actor','client'],export:['output','entity','format','force','actor','client'],
   save:['file','request-id','actor','client'],stats:['actor','client'],events:['offset','operation','actor','client','id'],
+  audit:['kind','min-body-chars','min-topics','limit','actor','client'],
   doctor:[],prompt:['output','format','force'],mcp:['client'],hook:['client'],config:['output','client','section','force']
 };
 const booleans=new Set(['read-only','help','force']);
@@ -98,6 +103,16 @@ async function printText(text){
   });});
 }
 
+function detectHookClient(argv){
+  for(let index=0;index<argv.length;index++){
+    const value=argv[index];
+    if(value==='--')break;
+    if(value==='--client')return argv[index+1];
+    if(value.startsWith('--client='))return value.slice('--client='.length);
+  }
+  return undefined;
+}
+
 export async function main(argv=process.argv.slice(2)){
   const parsed=parse(argv);
   if(parsed.help){await printText(help);return;}
@@ -107,10 +122,8 @@ export async function main(argv=process.argv.slice(2)){
   const saveOutput=async(path,content)=>{await protectOutput(path,config.root);await writeOutput(path,content,{force:flags.force});};
   if(command==='config'){
     const path=outputPath(flags);
-    const {generateConfig}=await import('../adapters/config.mjs');
-    const artifact=generateConfig({...options,section:flags.section});
-    await saveOutput(path,artifact.content);
-    await emitJson(process.stdout,{saved:true,output:resolve(path),format:artifact.format,memory_root:config.root,installed:false,hook_trust_changed:false});return;
+    const {exportConfig}=await import('../adapters/config.mjs');
+    await emitJson(process.stdout,await exportConfig(path,{...options,section:flags.section,force:flags.force}));return;
   }
   if(command==='mcp'){
     const {startMcp}=await import('../adapters/mcp.mjs');await startMcp(options);return;
@@ -163,10 +176,19 @@ export async function main(argv=process.argv.slice(2)){
       await saveOutput(path,content);
       await emitJson(process.stdout,{exported:true,id:document.id,entity,format,output:resolve(path)});return;
     }
+    const nonNegativeInt=(value,label)=>{
+      if(!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value)))throw adapterError('MEMORY_PAGINATION_INVALID',`${label} 必须是非负安全整数。`);
+      return Number(value);
+    };
     const args={op:command};
     if(command==='events'){
       for(const key of ['operation','actor','client','id'])if(flags[key]!==undefined)args[key]=flags[key];
-      if(flags.offset!==undefined){if(!/^\d+$/.test(flags.offset)||!Number.isSafeInteger(Number(flags.offset)))throw adapterError('MEMORY_PAGINATION_INVALID','offset 必须是非负安全整数。');args.offset=Number(flags.offset);}
+      if(flags.offset!==undefined)args.offset=nonNegativeInt(flags.offset,'offset');
+    }else if(command==='audit'){
+      if(flags.kind!==undefined)args.kind=flags.kind;
+      if(flags['min-body-chars']!==undefined)args.min_body_chars=nonNegativeInt(flags['min-body-chars'],'min-body-chars');
+      if(flags['min-topics']!==undefined)args.min_topics=nonNegativeInt(flags['min-topics'],'min-topics');
+      if(flags.limit!==undefined)args.limit=nonNegativeInt(flags.limit,'limit');
     }
     await emitJson(process.stdout,core.dispatch(store,'bernard_mem_context',args,access));
   }finally{store.close();}
@@ -175,8 +197,16 @@ export async function main(argv=process.argv.slice(2)){
 if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){
   main().catch(async error=>{
     if(error.hookFailure||process.argv[2]==='hook'){
-      const reason='Bernard-mem基础提示不可用：'+normalizeError(error).code+'；本轮停止，不绕过加载失败。';
-      try{await emitJson(process.stdout,{continue:false,stopReason:reason,systemMessage:reason});process.exitCode=0;}
+      const client=error.hookClient||detectHookClient(process.argv.slice(2));
+      let envelope;
+      try{
+        const {formatHarnessHookFailure}=await import('../adapters/harnesses/registry.mjs');
+        envelope=formatHarnessHookFailure(client,error);
+      }catch{
+        const reason='Bernard-mem基础提示不可用：'+normalizeError(error).code+'；本轮停止，不绕过加载失败。';
+        envelope={continue:false,stopReason:reason,systemMessage:reason};
+      }
+      try{await emitJson(process.stdout,envelope);process.exitCode=0;}
       catch{process.exitCode=exitCode(error);}
     }else process.exitCode=exitCode(error);
     await emitJson(process.stderr,{error:normalizeError(error,{effect:['EPIPE','ERR_STREAM_DESTROYED'].includes(error.code)?'unknown':'none'})}).catch(()=>{});

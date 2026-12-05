@@ -13,7 +13,7 @@ export const toolCatalog=[
     op:{enum:['topics','save_topic','search','read','remember','revisions','restore','receipt']},entity:{enum:['knowledge','matter','tool']},id:str,topic:str,query:str,topics:{...array,maxItems:20},expression:str,offset:integer,kind:{enum:['knowledge','notebook']},title:str,introduction:str,body:str,source_ids:array,revision:{type:'integer',minimum:1},status:{enum:['pending','processing','paused','blocked','completed','cancelled','failed']},refs:array,type:{enum:['script','template','skill']},verification:str,file:str,
     files:{type:'array',maxItems:128,items:object({path:str,content:str,encoding:{enum:['utf8','base64']},executable:{type:'boolean'}},['path','content'])},request_id:str
   },['op']),annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false}},
-  {name:'bernard_mem_context',description:'共享记忆状态与观测。status不依赖Bernard；stats查看AI正文读取频率，events分页看操作。正文返回不等于模型采纳。',inputSchema:object({op:{enum:['status','stats','events','prepare']},offset:integer,operation:str,actor:{enum:['ai','human','system']},client:str,id:str},['op']),annotations:{readOnlyHint:true,openWorldHint:false}}
+  {name:'bernard_mem_context',description:'共享记忆状态与观测。status不依赖Bernard；stats查看AI正文读取频率，events分页看操作，audit只读扫描膨胀知识候选（不返回正文、不计入读取）。正文返回不等于模型采纳。',inputSchema:object({op:{enum:['status','stats','events','audit','prepare']},offset:integer,operation:str,actor:{enum:['ai','human','system']},client:str,id:str,kind:{enum:['knowledge','notebook']},min_body_chars:{type:'integer',minimum:0,maximum:1000000},min_topics:{type:'integer',minimum:0,maximum:100},limit:{type:'integer',minimum:1,maximum:100}},['op']),annotations:{readOnlyHint:true,openWorldHint:false}}
 ];
 export function validate(schema:Schema,value:unknown,label='arguments'):void {
   if(value===null||value===undefined)failure('MEMORY_INVALID_ARGUMENTS',label+'不能为空。',{field:label});
@@ -40,6 +40,7 @@ export function dispatch(store:MemoryStore,toolName:string,input:Record<string,u
       if(p.op==='prepare')failure('CHECKPOINT_UNSUPPORTED_ROLE','Bernard-mem不管理会话检查点。');
       if(p.op==='status')return {api_version:API_VERSION,memory_root:store.root,read_only:store.readOnly,context_manager:'host-native'};
       if(p.op==='stats')return store.usageStats();
+      if(p.op==='audit')return store.auditKnowledge({kind:p.kind,min_body_chars:p.min_body_chars,min_topics:p.min_topics,limit:p.limit});
       return store.listEvents(p.offset,{operation:p.operation,actor:p.actor,client:p.client,object_id:p.id});
     }
     const receipt=p.request_id||context.requestId||randomUUID();

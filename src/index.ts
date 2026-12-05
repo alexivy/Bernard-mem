@@ -6,4 +6,4 @@ export {assemblePrompt,loadPromptBundle} from './prompts.js';
 export {reviewToolWrite} from './tool-paths.js';
 export type {MatterWrite} from './matters.js';
 export type {AssetWrite,AssetFile} from './assets.js';
-export type {Observation} from './observation.js';
+export type {Observation,AuditOptions,AuditCandidate,AuditReport} from './observation.js';

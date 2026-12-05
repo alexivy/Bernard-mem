@@ -12,10 +12,11 @@
     "./catalog": { "types": "./dist/catalog.d.ts", "import": "./dist/catalog.js" },
     "./pi": "./adapters/pi.mjs",
     "./mcp": "./adapters/mcp.mjs",
-    "./hooks": "./adapters/hooks.mjs"
+    "./hooks": "./adapters/hooks.mjs",
+    "./antigravity": "./adapters/harnesses/antigravity.mjs"
   },
   "bin": { "bernard-mem": "./bin/bernard-mem.mjs" },
   "files": ["dist", "bin", "adapters", "prompts"],
-  "scripts": { "build": "tsc -p tsconfig.json", "check": "tsc -p tsconfig.json --noEmit", "prepack": "npm run build" },
+  "scripts": { "build": "tsc -p tsconfig.json", "check": "tsc -p tsconfig.json --noEmit", "test": "node --test tests/*.test.mjs", "prepack": "npm run build" },
   "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.0" }
 }
