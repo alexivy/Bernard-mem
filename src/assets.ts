@@ -1,7 +1,7 @@
-import {mkdirSync,writeFileSync,renameSync,readFileSync,lstatSync,existsSync} from 'node:fs';
+import {mkdirSync,writeFileSync,renameSync,readFileSync,lstatSync,existsSync,rmSync} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import {join,dirname,isAbsolute} from 'node:path';
-import {checkedPath,documentId,page,unicodeSlice,type MemoryStore} from './memory.js';
+import {checkedPath,documentId,page,paginationMeta,unicodeSlice,type MemoryStore} from './memory.js';
 import {searchRecords} from './matters.js';
 import {failure} from './errors.js';
 export type AssetFile={path:string;content:string;encoding?:'utf8'|'base64';executable?:boolean};
@@ -29,8 +29,26 @@ export function saveAsset(store:MemoryStore,input:AssetWrite,receipt:string=rand
 }
 export function searchAssets(store:MemoryStore,query='',topics:string[]=[],offset=0,expression=''){return searchRecords(store,'assets',query,topics,offset,{expression});}
 export function readAsset(store:MemoryStore,id:string,file?:string,offset=0){documentId(id);page(offset);if(!store.table('assets'))failure('MEMORY_NOT_FOUND','工具资产不存在。');const row=store.db.prepare('SELECT data FROM assets WHERE id=?').get(id);if(!row)failure('MEMORY_NOT_FOUND','工具资产不存在。');const value=JSON.parse(String(row.data));
-  if(!file){const body=unicodeSlice(value.body,offset,10000);return {...value,body,directory:checkedPath(store.root,join(store.root,value.directory)),next_offset:offset+body.length<value.body.length?offset+body.length:null};}
+  if(!file){const body=unicodeSlice(value.body,offset,10000);return {...value,body,directory:checkedPath(store.root,join(store.root,value.directory)),...paginationMeta(value.body.length,offset,body.length)};}
   relativeFile(file);const entry=value.files.find((item:{path:string})=>item.path===file);if(!entry)failure('MEMORY_NOT_FOUND','工具文件不存在。');
   const filename=checkedPath(store.root,join(store.root,value.directory,file));if(!lstatSync(filename).isFile())failure('MEMORY_ASSET_INTEGRITY','工具文件不是普通文件。');const bytes=readFileSync(filename);if(digest(bytes)!==entry.sha256)failure('MEMORY_ASSET_INTEGRITY','工具文件内容与索引不符。');
-  const decoded=bytes.toString('utf8'),binary=bytes.includes(0)||!Buffer.from(decoded,'utf8').equals(bytes),content=binary?bytes.toString('base64'):decoded,body=unicodeSlice(content,offset,10000);return {id,revision:value.revision,file,encoding:binary?'base64':'utf8',body,next_offset:offset+body.length<content.length?offset+body.length:null};
+  const decoded=bytes.toString('utf8'),binary=bytes.includes(0)||!Buffer.from(decoded,'utf8').equals(bytes),content=binary?bytes.toString('base64'):decoded,body=unicodeSlice(content,offset,10000);return {id,revision:value.revision,file,encoding:binary?'base64':'utf8',body,...paginationMeta(content.length,offset,body.length)};
+}
+export function deleteAsset(store:MemoryStore,id:string,receipt:string=randomUUID()){
+  store.writable();documentId(id);
+  const directory=checkedPath(store.root,join(store.root,'tools',id));
+  if(existsSync(directory)){const stat=lstatSync(directory);if(stat.isSymbolicLink()||!stat.isDirectory())failure('MEMORY_PATH_INVALID','工具目录不是普通目录。');}
+  const result=store.transact(receipt,{op:'delete',entity:'tool',id},()=>{
+    if(!store.table('assets'))failure('MEMORY_NOT_FOUND','工具资产不存在。');
+    const row=store.db.prepare('SELECT data FROM assets WHERE id=?').get(id);
+    if(!row)failure('MEMORY_NOT_FOUND','工具资产不存在。');
+    const old=JSON.parse(String(row.data));
+    store.db.prepare('DELETE FROM assets WHERE id=?').run(id);
+    return {id,type:old.type,revision:old.revision,deleted:true};
+  });
+  if(existsSync(directory)&&!store.db.prepare('SELECT 1 FROM assets WHERE id=?').get(id)){
+    const stat=lstatSync(directory);
+    if(!stat.isSymbolicLink()&&stat.isDirectory())rmSync(directory,{recursive:true,force:true});
+  }
+  return result;
 }

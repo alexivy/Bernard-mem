@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import type {MemoryStore} from './memory.js';
-import {documentId,page,textQuery,unicodeSlice} from './memory.js';
+import {documentId,page,paginationMeta,textQuery,unicodeSlice} from './memory.js';
 import {compileTopicExpression,validTopicName} from './query.js';
 import {failure} from './errors.js';
 export type MatterWrite={id:string;title:string;topics:string[];introduction:string;body:string;status:'pending'|'processing'|'paused'|'blocked'|'completed'|'cancelled'|'failed';refs?:string[]};
@@ -23,4 +23,4 @@ export function searchRecords(store:MemoryStore,table:'matters'|'assets',query:s
     const documents=store.db.prepare(`SELECT data FROM ${table} m WHERE ${where} ORDER BY ${order} LIMIT 20 OFFSET ?`).all(...params,start).map(row=>{const {body,files,...metadata}=JSON.parse(String(row.data));return metadata;});
   return {total,documents,next_offset:start+20<total?start+20:null};
 }
-export function readMatter(store:MemoryStore,id:string,offset=0){documentId(id);page(offset);if(!store.table('matters'))failure('MEMORY_NOT_FOUND','事项记忆不存在。');const row=store.db.prepare('SELECT data FROM matters WHERE id=?').get(id);if(!row)failure('MEMORY_NOT_FOUND','事项记忆不存在。');const value=JSON.parse(String(row.data)),body=unicodeSlice(value.body,offset,10000);return {...value,body,next_offset:offset+body.length<value.body.length?offset+body.length:null};}
+export function readMatter(store:MemoryStore,id:string,offset=0){documentId(id);page(offset);if(!store.table('matters'))failure('MEMORY_NOT_FOUND','事项记忆不存在。');const row=store.db.prepare('SELECT data FROM matters WHERE id=?').get(id);if(!row)failure('MEMORY_NOT_FOUND','事项记忆不存在。');const value=JSON.parse(String(row.data)),body=unicodeSlice(value.body,offset,10000);return {...value,body,...paginationMeta(value.body.length,offset,body.length)};}

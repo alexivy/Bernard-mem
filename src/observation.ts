@@ -6,7 +6,7 @@ export type Observation={id?:string;operation:string;actor?:'ai'|'human'|'system
 export type AuditOptions={kind?:DocumentKind;min_body_chars?:number;min_topics?:number;limit?:number};
 export type AuditCandidate={id:string;kind:DocumentKind;title:string;revision:number;body_chars:number;topic_count:number;topics:string[];ai_reads:number;last_read:number|null;signals:('large_body'|'wide_topics')[]};
 export type AuditReport={total_documents:number;flagged_count:number;thresholds:{min_body_chars:number;min_topics:number};kind?:DocumentKind;documents:AuditCandidate[];truncated:boolean;guidance?:string};
-const AUDIT_SPLIT_GUIDANCE='膨胀知识拆分：采用「原 id 瘦身保留单一主干 + 溢出主题拆为新 id」，同步收紧各自 topics（粗路由）与 introduction（细路由）；不留重复副本，不硬拆或删除已有 Topic；涉及跨层迁移或大范围重构先向用户确认。';
+const AUDIT_SPLIT_GUIDANCE='膨胀知识拆分：采用「原 id 瘦身保留单一主干 + 溢出主题拆为新 id」，同步收紧各自 topics（粗路由）与 introduction（细路由），不留重复副本；如需删除实体或通过 delete_topic/replace_topic 清理、合并 Topic，先向用户说明影响范围并获得确认。';
 export function recordEvent(store:MemoryStore,event:Observation){
   if(store.readOnly)return {recorded:false,reason:'read_only'};
   const id=event.id||randomUUID(),data:Record<string,string|number>={};

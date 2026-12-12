@@ -4,7 +4,7 @@ import {isAbsolute} from 'node:path';
 import {failure} from './errors.js';
 
 export type PromptBundle={text:string;hash:string;version:string;files:{path:string;sha256:string}[]};
-const version='3';
+const version='6';
 const paths=['charter/principles.md','charter/evolution-policy.md','bindings.md'] as const;
 const digest=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
 
