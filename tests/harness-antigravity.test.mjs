@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,existsSync} from 'node:fs';
+import {mkdtempSync,readFileSync,realpathSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -67,10 +67,9 @@ test('antigravity harness: native plugin export (pure hook), lifecycle hooks, fa
 
     const hooksCfg=JSON.parse(readFileSync(join(pluginDir,'hooks.json'),'utf8'));
     assert.ok(Array.isArray(hooksCfg['bernard-mem'].SessionStart));
-    assert.ok(Array.isArray(hooksCfg['bernard-mem'].PreInvocation));
+    assert.equal(hooksCfg['bernard-mem'].PreInvocation,undefined);
     assert.equal(hooksCfg['bernard-mem'].SessionStart[0].type,'command');
     assert.equal(hooksCfg['bernard-mem'].SessionStart[0].hooks,undefined);
-    assert.equal(hooksCfg['bernard-mem'].PreInvocation[0].type,'command');
     assert.match(hooksCfg['bernard-mem'].SessionStart[0].command,/--client' 'antigravity'/);
 
     // Explicit --section plugin + --force works; without --force refuses overwrite
@@ -90,11 +89,6 @@ test('antigravity harness: native plugin export (pure hook), lifecycle hooks, fa
     res=run(['config','--root',root,'--client','antigravity','--output',join(root,'tools')]);
     assert.equal(res.status,2);
 
-    const linkTarget=join(work,'link-target');
-    symlinkSync(pluginDir,linkTarget);
-    res=run(['config','--root',root,'--client','antigravity','--force','--output',linkTarget]);
-    assert.equal(res.status,2);
-
     // 2. SessionStart injects prompt & records prompt_emitted
     res=run(['hook','--root',root,'--client','antigravity'],JSON.stringify({
       hookEventName:'SessionStart',
@@ -107,26 +101,18 @@ test('antigravity harness: native plugin export (pure hook), lifecycle hooks, fa
     assert.equal(ssOut.injectSteps.length,1);
     assert.ok(ssOut.injectSteps[0].systemMessage.systemMessage.includes(JSON.stringify(root)));
 
-    // 3. PreInvocation health gate returns {} without duplicating prompt
-    res=run(['hook','--root',root,'--client','antigravity'],JSON.stringify({
-      hookEventName:'PreInvocation',
-      conversationId:'agy-conv-1',
-      invocationNum:0,
-      initialNumSteps:1
-    }));
+    // 3. Unsupported hook events (including PreInvocation) are safe no-ops
+    res=run(['hook','--root',root,'--client','antigravity'],JSON.stringify({hookEventName:'PreInvocation',conversationId:'agy-conv-1'}));
     assert.equal(res.status,0,res.stderr);
     assert.deepEqual(JSON.parse(res.stdout),{});
-
-    // 4. Unsupported hook events are safe no-ops
     res=run(['hook','--root',root,'--client','antigravity'],JSON.stringify({hookEventName:'PostToolUse',conversationId:'agy-conv-1'}));
     assert.equal(res.status,0,res.stderr);
     assert.deepEqual(JSON.parse(res.stdout),{});
 
-    // 5. Fail-closed on PreInvocation (missing store) -> terminationBehavior: terminate + errorMessage
+    // 4. Fail-closed on SessionStart (missing store) -> terminationBehavior: terminate + errorMessage
     res=run(['hook','--root',join(work,'missing'),'--client','antigravity'],JSON.stringify({
-      hookEventName:'PreInvocation',
-      conversationId:'agy-conv-2',
-      invocationNum:0
+      hookEventName:'SessionStart',
+      conversationId:'agy-conv-2'
     }));
     assert.equal(res.status,0);
     const missingFail=JSON.parse(res.stdout);
@@ -134,8 +120,8 @@ test('antigravity harness: native plugin export (pure hook), lifecycle hooks, fa
     assert.equal(missingFail.continue,undefined);
     assert.ok(missingFail.injectSteps[0].errorMessage.userMessage.includes('Bernard-mem基础提示不可用'));
 
-    // 6. Fail-closed BEFORE runHook (invalid relative root) still emits Antigravity envelope
-    res=run(['hook','--root','relative/path','--client','antigravity'],JSON.stringify({hookEventName:'PreInvocation'}));
+    // 5. Fail-closed BEFORE runHook (invalid relative root) still emits Antigravity envelope
+    res=run(['hook','--root','relative/path','--client','antigravity'],JSON.stringify({hookEventName:'SessionStart'}));
     assert.equal(res.status,0);
     const badRootFail=JSON.parse(res.stdout);
     assert.equal(badRootFail.terminationBehavior,'terminate');

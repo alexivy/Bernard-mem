@@ -1,5 +1,5 @@
 import {isAbsolute,dirname,basename,join,resolve,relative} from 'node:path';
-import {readFile,writeFile,rename,unlink,lstat,mkdir,realpath} from 'node:fs/promises';
+import {readFile,writeFile,rename,unlink,stat,mkdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 
@@ -51,87 +51,43 @@ export async function readInput(stream=process.stdin,limit=MAX_INPUT_BYTES){
   return Buffer.concat(parts).toString('utf8');
 }
 export async function readJsonFile(path){
-  const info=await lstat(path);
+  const info=await stat(path);
   if(!info.isFile()||info.size>MAX_INPUT_BYTES)throw adapterError('MEMORY_INPUT_TOO_LARGE','输入必须为不超过 4MiB 的普通 JSON 文件。');
-  const content=await readFile(path,'utf8');
-  if(Buffer.byteLength(content)>MAX_INPUT_BYTES)throw adapterError('MEMORY_INPUT_TOO_LARGE','输入文件超过 4MiB。');
-  return jsonObject(content,path);
+  return jsonObject(await readFile(path,'utf8'),path);
 }
 export const posixQuote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
 export const cliEntryPath=()=>fileURLToPath(new URL('../bin/bernard-mem.mjs',import.meta.url));
 export const hookFailureReason=error=>'Bernard-mem基础提示不可用：'+normalizeError(error).code+'；本轮停止，不绕过加载失败。';
 
-async function canonicalOrPending(targetPath){
-  let current=resolve(targetPath);
-  const pending=[];
-  while(true){
-    try{
-      const base=await realpath(current);
-      return pending.length?join(base,...pending.reverse()):base;
-    }catch(error){
-      if(error.code!=='ENOENT')throw error;
-      const parent=dirname(current);
-      if(parent===current)return resolve(targetPath);
-      pending.push(basename(current));
-      current=parent;
-    }
-  }
-}
-
 /** Do not let a management export/config artifact replace the live store or tool assets. */
 export async function protectOutput(path,root){
-  const parent=await realpath(dirname(resolve(path)));
-  const target=join(parent,basename(path));
-  let canonicalRoot;
-  try{canonicalRoot=await realpath(root);}catch(error){if(error.code==='ENOENT')canonicalRoot=resolve(root);else throw error;}
-  const name=relative(canonicalRoot,target);
-  if(['memory.sqlite','memory.sqlite-wal','memory.sqlite-shm','memory.sqlite-journal'].includes(name)||name==='tools'||name.startsWith('tools/')||name.startsWith('tools\\'))throw adapterError('MEMORY_OUTPUT_INVALID','输出不能覆盖记忆数据库、辅助文件或已保存的工具资产。');
+  const rel=relative(resolve(root),resolve(path));
+  if(['memory.sqlite','memory.sqlite-wal','memory.sqlite-shm','memory.sqlite-journal'].includes(rel)||rel==='tools'||rel.startsWith('tools/')||rel.startsWith('tools\\'))
+    throw adapterError('MEMORY_OUTPUT_INVALID','输出不能覆盖记忆数据库、辅助文件或已保存的工具资产。');
 }
 /** No implicit output directory, no default/global configuration location. */
 export async function writeOutput(path,content,{force=false}={}){
   if(typeof path!=='string'||!path||path==='-')throw adapterError('MEMORY_OUTPUT_REQUIRED','必须显式指定 --output 文件路径。');
   if(!force){await writeFile(path,content,{encoding:'utf8',flag:'wx',mode:0o600});return;}
-  try{const info=await lstat(path);if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1)throw adapterError('MEMORY_OUTPUT_INVALID','输出目标必须是独占普通文件。');}
-  catch(error){if(error.code!=='ENOENT')throw error;}
   const temporary=join(dirname(path),'.'+basename(path)+'.'+randomUUID()+'.tmp');
   try{await writeFile(temporary,content,{encoding:'utf8',flag:'wx',mode:0o600});await rename(temporary,path);}
   finally{await unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});}
 }
-/** Safely write a self-contained directory artifact (e.g., native plugin bundle) without touching memory store or global config. */
+/** Write a self-contained directory artifact (e.g., native plugin bundle) without touching memory store. */
 export async function writeOutputDirectory(outputDir,files,{root,force=false}={}){
   if(typeof outputDir!=='string'||!outputDir||outputDir==='-')throw adapterError('MEMORY_OUTPUT_REQUIRED','必须显式指定 --output 目录路径。');
   const targetDir=resolve(outputDir);
-  let canonicalRoot;
-  try{canonicalRoot=await realpath(root);}catch(error){if(error.code==='ENOENT')canonicalRoot=resolve(root);else throw error;}
-  const canonicalTarget=await canonicalOrPending(targetDir);
-  const rel=relative(canonicalRoot,canonicalTarget);
+  const rel=relative(resolve(root),targetDir);
   if(rel===''||rel==='tools'||rel.startsWith('tools/')||rel.startsWith('tools\\')||['memory.sqlite','memory.sqlite-wal','memory.sqlite-shm','memory.sqlite-journal'].includes(rel)){
     throw adapterError('MEMORY_OUTPUT_INVALID','输出目录不能指向记忆根目录、数据库文件或已保存的工具资产目录。');
   }
-  const checkDir=async dir=>{
-    try{
-      const info=await lstat(dir);
-      if(info.isSymbolicLink()||!info.isDirectory())throw adapterError('MEMORY_OUTPUT_INVALID','输出目录目标必须是普通目录，不能是符号链接或文件。');
-    }catch(error){if(error.code!=='ENOENT')throw error;}
-  };
-  await checkDir(targetDir);
   const entries=Object.entries(files).map(([name,content])=>{
     if(!name||isAbsolute(name)||name.split(/[\\/]/).some(part=>!part||part==='.'||part==='..'))throw adapterError('MEMORY_OUTPUT_INVALID','目录产物包含非法相对路径：'+name);
     return {name,full:join(targetDir,name),content};
   });
-  const subdirs=new Set(entries.map(entry=>dirname(entry.full)).filter(dir=>dir!==targetDir));
-  for(const dir of subdirs)await checkDir(dir);
-  if(!force){
-    for(const entry of entries){
-      try{
-        await lstat(entry.full);
-        throw Object.assign(new Error(`EEXIST: file already exists, open '${entry.full}'`),{code:'EEXIST'});
-      }catch(error){if(error.code!=='ENOENT')throw error;}
-    }
-  }
   await mkdir(targetDir,{recursive:true,mode:0o700});
-  for(const dir of subdirs)await mkdir(dir,{recursive:true,mode:0o700});
   for(const entry of entries){
+    await mkdir(dirname(entry.full),{recursive:true,mode:0o700});
     await protectOutput(entry.full,root);
     await writeOutput(entry.full,entry.content,{force});
   }

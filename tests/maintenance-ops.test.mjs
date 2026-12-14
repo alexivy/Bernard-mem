@@ -167,7 +167,7 @@ test('replace_topic atomically migrates knowledge/matter/tool, appends revisions
   });
 });
 
-test('read-only mode blocks maintenance ops and prompt v6 documents confirmation boundary and volume guards',()=>{
+test('read-only mode blocks maintenance ops and prompt v8 documents confirmation boundary, topic guards, and consolidation',()=>{
   withStore((store,root)=>{
     call(store,{op:'save_topic',topic:'work#alpha',introduction:'Alpha'});
     call(store,{op:'save_topic',topic:'work#beta',introduction:'Beta'});
@@ -178,14 +178,19 @@ test('read-only mode blocks maintenance ops and prompt v6 documents confirmation
       assert.throws(()=>call(ro,{op:'delete',entity:'knowledge',id:'k1'}),err=>err.code==='MEMORY_READ_ONLY');
       assert.throws(()=>call(ro,{op:'delete_topic',topic:'work#beta'}),err=>err.code==='MEMORY_READ_ONLY');
       assert.throws(()=>call(ro,{op:'replace_topic',topic:'work#alpha',topics:['work#beta']}),err=>err.code==='MEMORY_READ_ONLY');
+      assert.throws(()=>call(ro,{op:'mark_consolidation',phase:'start'}),err=>err.code==='MEMORY_READ_ONLY');
     }finally{ro.close();}
 
     const bundle=loadPromptBundle({root});
-    assert.equal(bundle.version,'6');
+    assert.equal(bundle.version,'8');
     assert.equal(bundle.text.includes('op:"move"'),false);
     assert.ok(bundle.text.includes('op:"delete"'));
     assert.ok(bundle.text.includes('op:"delete_topic"'));
     assert.ok(bundle.text.includes('op:"replace_topic"'));
+    assert.ok(bundle.text.includes('consolidation_check'));
+    assert.ok(bundle.text.includes('consolidation_plan'));
+    assert.ok(bundle.text.includes('mark_consolidation'));
+    assert.ok(bundle.text.includes('≥5 个 Topic'));
     assert.ok(bundle.text.includes('获得当次明确确认'));
     assert.ok(bundle.text.includes('8,000'));
     assert.ok(bundle.text.includes('1MiB'));
@@ -279,5 +284,70 @@ test('knowledge body hard limits, notebook soft/anti-append warnings without cha
     assert.equal(page2.next_offset,null);
     assert.equal(page2.truncated,undefined);
     assert.equal(page2.warning,undefined);
+  });
+});
+
+test('remember warns on >=5 topics and audit/consolidation_check/consolidation_plan/mark_consolidation work end-to-end',()=>{
+  withStore(store=>{
+    const topics=['work#t1','work#t2','work#t3','work#t4','work#t5','work#t6'];
+    for(const t of topics)call(store,{op:'save_topic',topic:t,introduction:`Topic ${t}`});
+
+    // 4 topics -> no warning; 5 topics -> soft warning without breaking save
+    const ok4=call(store,{op:'remember',entity:'knowledge',kind:'knowledge',id:'k-4t',title:'K4',introduction:'K4',body:'short body',topics:topics.slice(0,4)});
+    assert.equal(ok4.warning,undefined);
+    assert.equal(ok4.topic_count,undefined);
+    const warn5=call(store,{op:'remember',entity:'knowledge',kind:'knowledge',id:'k-5t',title:'K5',introduction:'K5',body:'short body',topics:topics.slice(0,5)});
+    assert.equal(warn5.saved,true);
+    assert.equal(warn5.topic_count,5);
+    assert.match(warn5.warning,/5个Topic/);
+
+    // Create a cold giant notebook (0 reads) vs a hot drifting notebook (8 reads + 3 monotonically growing revs)
+    call(store,{op:'remember',entity:'knowledge',kind:'notebook',id:'nb-cold-huge',title:'Cold Huge',introduction:'Cold',body:'c'.repeat(12000),topics:['work#t1']});
+    call(store,{op:'remember',entity:'knowledge',kind:'notebook',id:'nb-hot-drift',title:'Hot Drift',introduction:'Hot',body:'h'.repeat(2400),topics:['work#t1']});
+    call(store,{op:'remember',entity:'knowledge',kind:'notebook',id:'nb-hot-drift',title:'Hot Drift',introduction:'Hot',body:'h'.repeat(2400)+'x'.repeat(400),topics:['work#t1']});
+    call(store,{op:'remember',entity:'knowledge',kind:'notebook',id:'nb-hot-drift',title:'Hot Drift',introduction:'Hot',body:'h'.repeat(2400)+'x'.repeat(400)+'y'.repeat(400),topics:['work#t1']});
+    for(let i=0;i<8;i++)call(store,{op:'read',entity:'knowledge',id:'nb-hot-drift'});
+
+    // Audit ranks hot drifting doc ahead of 0-read giant doc and attaches hot_notebook + high_churn_growth
+    const audit=dispatch(store,'bernard_mem_context',{op:'audit',limit:5});
+    assert.equal(audit.hot_flagged_count,1);
+    assert.equal(audit.documents[0].id,'nb-hot-drift');
+    assert.ok(audit.documents[0].signals.includes('hot_notebook'));
+    assert.ok(audit.documents[0].signals.includes('high_churn_growth'));
+    assert.equal(audit.documents[1].id,'nb-cold-huge');
+
+    // consolidation_check: activity threshold defaults (min_writes=8, min_reads=50) not yet met -> needed=false
+    const checkLow=dispatch(store,'bernard_mem_context',{op:'consolidation_check'});
+    assert.equal(checkLow.needed,false);
+    assert.equal(checkLow.gates.activity.passed,false);
+
+    // Lower thresholds -> needed=true; consolidation_plan returns recommended_actions + playbook
+    const checkReady=dispatch(store,'bernard_mem_context',{op:'consolidation_check',min_writes:3,min_reads:5});
+    assert.equal(checkReady.needed,true);
+    assert.equal(checkReady.gates.dirty.hot_candidates,1);
+    const plan=dispatch(store,'bernard_mem_context',{op:'consolidation_plan',min_writes:3,min_reads:5,limit:3});
+    assert.equal(plan.candidates[0].id,'nb-hot-drift');
+    assert.ok(plan.candidates[0].recommended_actions.length>=2);
+    assert.ok(plan.playbook.length>=4);
+
+    // Lock gate: mark start blocks concurrent consolidation_check
+    const started=call(store,{op:'mark_consolidation',phase:'start',introduction:'begin',request_id:'cons-start-1'});
+    assert.equal(started.saved,true);
+    assert.equal(started.operation,'consolidation_started');
+    const startedReplay=call(store,{op:'mark_consolidation',phase:'start',introduction:'begin',request_id:'cons-start-1'});
+    assert.equal(startedReplay.event_id,started.event_id);
+    const checkLocked=dispatch(store,'bernard_mem_context',{op:'consolidation_check',min_writes:3,min_reads:5});
+    assert.equal(checkLocked.needed,false);
+    assert.equal(checkLocked.locked,true);
+
+    // Complete clears lock and resets watermark -> time gate blocks re-trigger when min_days=7
+    const completed=call(store,{op:'mark_consolidation',phase:'complete',introduction:'cleaned nb-hot-drift'});
+    assert.equal(completed.operation,'consolidation_completed');
+    const checkAfter=dispatch(store,'bernard_mem_context',{op:'consolidation_check',min_writes:1,min_reads:1,min_days:7});
+    assert.equal(checkAfter.needed,false);
+    assert.equal(checkAfter.locked,false);
+    assert.equal(checkAfter.gates.time.passed,false);
+    assert.equal(checkAfter.gates.activity.knowledge_writes,0);
+    assert.equal(checkAfter.gates.activity.knowledge_reads,0);
   });
 });

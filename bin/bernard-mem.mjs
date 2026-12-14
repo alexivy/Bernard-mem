@@ -19,15 +19,21 @@ Commands:
   stats                        AI body-read/operation statistics
   events                       Paged observations; --offset N --operation OP --actor ACTOR
                                --client CLIENT --id ID filters
-  audit                        Read-only scan for bloated knowledge candidates (body size / topic count / reads)
+  audit                        Read-only scan for knowledge needing cleanup (most-read first)
                                --kind knowledge|notebook --min-body-chars N --min-topics N --limit N
+  consolidation-check          Check whether knowledge cleanup is needed (interval / activity / docs to review)
+                               --min-days N --min-writes N --min-reads N --min-hot N --lock-ttl N --limit N
+  consolidation-plan           List top documents to clean up with concrete actions and steps
+                               Same filter/check options as consolidation-check
+  consolidation-mark           Record cleanup start/complete/abort timestamp
+                               --phase start|complete|abort [--summary TEXT] [--request-id ID]
   doctor                       Check package prompt and existing store without creating it
   prompt                       Print complete charter + bindings; --format json for manifest
                                Optional --output FILE
   mcp                          Run newline-delimited MCP stdio server
   hook                         Read one hook JSON from stdin; --client codex|claude|antigravity
                                Codex/Claude: SessionStart startup/resume/clear/compact & SubagentStart
-                               Antigravity: SessionStart (inject) & PreInvocation (fail-closed gate)
+                               Antigravity: SessionStart (inject)
   config --output PATH         Export native config or plugin bundle; --client codex|claude|antigravity|both
                                --section mcp|hooks|all (codex/claude/both) or plugin (antigravity dir)
                                both is a JSON bundle, NOT a native config file
@@ -58,6 +64,9 @@ const allowed={
   init:[],call:['file','request-id','actor','client'],export:['output','entity','format','force','actor','client'],
   save:['file','request-id','actor','client'],stats:['actor','client'],events:['offset','operation','actor','client','id'],
   audit:['kind','min-body-chars','min-topics','limit','actor','client'],
+  'consolidation-check':['kind','min-body-chars','min-topics','min-days','min-writes','min-reads','min-hot','lock-ttl','limit','actor','client'],
+  'consolidation-plan':['kind','min-body-chars','min-topics','min-days','min-writes','min-reads','min-hot','lock-ttl','limit','actor','client'],
+  'consolidation-mark':['phase','summary','request-id','actor','client'],
   doctor:[],prompt:['output','format','force'],mcp:['client'],hook:['client'],config:['output','client','section','force']
 };
 const booleans=new Set(['read-only','help','force']);
@@ -132,7 +141,7 @@ export async function main(argv=process.argv.slice(2)){
     const {runHook}=await import('../adapters/hooks.mjs');await runHook(options);return;
   }
   if(command==='prompt'){
-    const core=await loadKernel(),bundle=core.assemblePrompt({root:config.root});
+    const core=await loadKernel(),mode=config.readOnly?'read-only':'read-write',bundle=core.assemblePrompt({root:config.root,mode});
     if(flags.format&&!['json','text'].includes(flags.format))throw adapterError('MEMORY_FORMAT_INVALID','prompt --format 必须为 text 或 json。');
     const content=flags.format==='json'?JSON.stringify(bundle,null,2)+'\n':bundle.text+'\n';
     if(flags.output){await saveOutput(outputPath(flags),content);await emitJson(process.stdout,{saved:true,output:resolve(flags.output),hash:bundle.hash,version:bundle.version});}
@@ -149,12 +158,12 @@ export async function main(argv=process.argv.slice(2)){
       await emitJson(process.stdout,{initialized:true,...core.dispatch(store,'bernard_mem_context',{op:'status'},access)});return;
     }
     if(command==='doctor'){
-      const bundle=core.loadPromptBundle({root:config.root});
+      const mode=config.readOnly?'read-only':'read-write',bundle=core.loadPromptBundle({root:config.root,mode});
       // A readable SQLite file alone is not proof of a usable memory store.
       core.dispatch(store,'bernard_mem_memory',{op:'search',entity:'knowledge'},access);
       await emitJson(process.stdout,{ok:true,api_version:core.API_VERSION,memory_root:store.root,
         configured_read_only:config.readOnly,checked_read_only:true,prompt:{hash:bundle.hash,version:bundle.version,files:bundle.files},
-        tools:core.toolCatalog.map(tool=>tool.name),context_manager:'host-native',model_verified:false});return;
+        tools:core.toolCatalogForMode(mode).map(tool=>tool.name),context_manager:'host-native',model_verified:false});return;
     }
     if(command==='call'){
       if(flags.file&&positionals[1]!==undefined)throw adapterError('MEMORY_ARGUMENTS_INVALID','call 的 JSON 参数与 --file 不能同时提供。');
@@ -180,15 +189,28 @@ export async function main(argv=process.argv.slice(2)){
       if(!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value)))throw adapterError('MEMORY_PAGINATION_INVALID',`${label} 必须是非负安全整数。`);
       return Number(value);
     };
-    const args={op:command};
+    if(command==='consolidation-mark'){
+      if(!flags.phase)throw adapterError('MEMORY_ARGUMENTS_INVALID','consolidation-mark 需要 --phase start|complete|abort。');
+      const markArgs={op:'mark_consolidation',phase:flags.phase,...(flags.summary?{introduction:flags.summary}:{}),...(flags['request-id']?{request_id:flags['request-id']}:{})};
+      await emitJson(process.stdout,core.dispatch(store,'bernard_mem_memory',markArgs,access));return;
+    }
+    const opMap={'consolidation-check':'consolidation_check','consolidation-plan':'consolidation_plan'};
+    const args={op:opMap[command]||command};
     if(command==='events'){
       for(const key of ['operation','actor','client','id'])if(flags[key]!==undefined)args[key]=flags[key];
       if(flags.offset!==undefined)args.offset=nonNegativeInt(flags.offset,'offset');
-    }else if(command==='audit'){
+    }else if(['audit','consolidation-check','consolidation-plan'].includes(command)){
       if(flags.kind!==undefined)args.kind=flags.kind;
       if(flags['min-body-chars']!==undefined)args.min_body_chars=nonNegativeInt(flags['min-body-chars'],'min-body-chars');
       if(flags['min-topics']!==undefined)args.min_topics=nonNegativeInt(flags['min-topics'],'min-topics');
       if(flags.limit!==undefined)args.limit=nonNegativeInt(flags.limit,'limit');
+      if(command!=='audit'){
+        if(flags['min-days']!==undefined)args.min_days=nonNegativeInt(flags['min-days'],'min-days');
+        if(flags['min-writes']!==undefined)args.min_writes=nonNegativeInt(flags['min-writes'],'min-writes');
+        if(flags['min-reads']!==undefined)args.min_reads=nonNegativeInt(flags['min-reads'],'min-reads');
+        if(flags['min-hot']!==undefined)args.min_hot_candidates=nonNegativeInt(flags['min-hot'],'min-hot');
+        if(flags['lock-ttl']!==undefined)args.lock_ttl_minutes=nonNegativeInt(flags['lock-ttl'],'lock-ttl');
+      }
     }
     await emitJson(process.stdout,core.dispatch(store,'bernard_mem_context',args,access));
   }finally{store.close();}

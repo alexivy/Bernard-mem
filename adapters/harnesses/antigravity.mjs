@@ -1,9 +1,7 @@
 import {openStore,connectionOptions,observePrompt,posixQuote,cliEntryPath,hookFailureReason,writeOutputDirectory,adapterError} from '../runtime.mjs';
 
-const supportedEvents=new Set(['SessionStart','PreInvocation']);
-
 export function supportsAntigravityHook(event){
-  return !!event&&typeof event==='object'&&!Array.isArray(event)&&supportedEvents.has(event.hookEventName);
+  return !!event&&typeof event==='object'&&!Array.isArray(event)&&event.hookEventName==='SessionStart';
 }
 
 export function formatAntigravityHookFailure(error){
@@ -11,27 +9,19 @@ export function formatAntigravityHookFailure(error){
   return {injectSteps:[{errorMessage:{userMessage:reason}}],terminationBehavior:'terminate'};
 }
 
-/**
- * Build Antigravity hook output (pure hook mode) without reading transcript paths, credentials, cwd or root from stdin.
- * - SessionStart: dynamically assembles prompt and injects it via systemMessage, recording prompt_emitted.
- * - PreInvocation: lightweight health gate returning {} when healthy, failing closed via terminate on error.
- */
+/** Build Antigravity SessionStart hook output to inject the base prompt once per session. */
 export async function prepareAntigravityHook(event,options={}){
   if(!event||typeof event!=='object'||Array.isArray(event))throw adapterError('MEMORY_INVALID_ARGUMENTS','Hook 输入必须是 JSON 对象。');
   if(!supportsAntigravityHook(event))return {output:{},close(){}};
   const {core,config,store}=await openStore(options,false);
   try{
-    const bundle=core.assemblePrompt({root:config.root});
+    const bundle=core.assemblePrompt({root:config.root,mode:config.readOnly?'read-only':'read-write'});
     const session=typeof event.conversationId==='string'?event.conversationId:undefined;
-    if(event.hookEventName==='SessionStart'){
-      return {
-        output:{injectSteps:[{systemMessage:{systemMessage:bundle.text}}]},
-        // Called only after the output stream acknowledges the complete JSON line.
-        emitted:()=>observePrompt(store,bundle,{client:'antigravity',event:'SessionStart',session}),
-        close:()=>store.close()
-      };
-    }
-    return {output:{},close:()=>store.close()};
+    return {
+      output:{injectSteps:[{systemMessage:{systemMessage:bundle.text}}]},
+      emitted:()=>observePrompt(store,bundle,{client:'antigravity',event:'SessionStart',session}),
+      close:()=>store.close()
+    };
   }catch(error){store.close();throw error;}
 }
 
@@ -61,8 +51,7 @@ export function buildAntigravityPlugin(options={}){
   };
   const hooksConfig={
     'bernard-mem':{
-      SessionStart:[handler],
-      PreInvocation:[handler]
+      SessionStart:[handler]
     }
   };
   return {

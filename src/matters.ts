@@ -1,10 +1,9 @@
-import {randomUUID} from 'node:crypto';
 import type {MemoryStore} from './memory.js';
 import {documentId,page,paginationMeta,textQuery,unicodeSlice} from './memory.js';
 import {compileTopicExpression,validTopicName} from './query.js';
 import {failure} from './errors.js';
 export type MatterWrite={id:string;title:string;topics:string[];introduction:string;body:string;status:'pending'|'processing'|'paused'|'blocked'|'completed'|'cancelled'|'failed';refs?:string[]};
-export function saveMatter(store:MemoryStore,input:MatterWrite,receipt:string=randomUUID()){
+export function saveMatter(store:MemoryStore,input:MatterWrite,receipt?:string){
   store.writable();store.checkDocument(input);
   if(!['pending','processing','paused','blocked','completed','cancelled','failed'].includes(input.status))failure('MEMORY_STATUS_INVALID','事项状态无效。');
   if(input.refs&&(!Array.isArray(input.refs)||input.refs.some(ref=>typeof ref!=='string'||ref.length>2048)))failure('MEMORY_REFS_INVALID','事项引用需要有效字符串数组。');

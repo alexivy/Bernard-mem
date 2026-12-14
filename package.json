@@ -9,7 +9,6 @@
   "exports": {
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
     "./query": { "types": "./dist/query.d.ts", "import": "./dist/query.js" },
-    "./catalog": { "types": "./dist/catalog.d.ts", "import": "./dist/catalog.js" },
     "./pi": "./adapters/pi.mjs",
     "./mcp": "./adapters/mcp.mjs",
     "./hooks": "./adapters/hooks.mjs",

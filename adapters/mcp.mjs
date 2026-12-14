@@ -1,4 +1,3 @@
-import {randomUUID} from 'node:crypto';
 import {MAX_INPUT_BYTES,openStore,adapterError,normalizeError,emitJson} from './runtime.mjs';
 
 const protocols=['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
@@ -12,7 +11,7 @@ const validId=value=>value===null||typeof value==='string'&&value.length<=256||t
 /** Public newline-delimited MCP stdio transport. No task or host/broker dependencies. */
 export async function startMcp(options={}){
   const input=options.input||process.stdin,output=options.output||process.stdout;
-  const connectionId=randomUUID(),pending=new Map();
+  const pending=new Map();
   let state='new',store,core,config,bundle,closed=false,outputFailed;
   const send=async value=>{
     if(outputFailed)throw outputFailed;
@@ -32,33 +31,34 @@ export async function startMcp(options={}){
       try{
         const opened=await openStore(options,false);core=opened.core;config=opened.config;store=opened.store;
         controller.signal.throwIfAborted();
-        bundle=core.loadPromptBundle({root:config.root});
+        const mode=config.readOnly?'read-only':'read-write';
+        bundle=core.loadPromptBundle({root:config.root,mode});
+        state='ready';
         await result(id,{protocolVersion:protocols.includes(params.protocolVersion)?params.protocolVersion:protocols[0],
           capabilities:{tools:{},resources:{}},serverInfo:{name:'bernard-mem',version:'0.1.0'},instructions:bundle.text});
-        state='ready';
       }catch(error){store?.close();store=undefined;state='new';throw error;}
       return;
     }
     if(method==='ping')return result(id,{});
     if(state!=='ready')return fail(id,-32002,'Server not initialized');
-    if(method==='tools/list')return result(id,{tools:core.toolCatalog});
+    const mode=config.readOnly?'read-only':'read-write';
+    const catalog=core.toolCatalogForMode(mode);
+    if(method==='tools/list')return result(id,{tools:catalog});
     if(method==='resources/list')return result(id,{resources:[
       {uri:promptUri,name:'Bernard-mem base prompt',mimeType:'text/markdown',description:'随包 charter、API 绑定与本连接共享根'},
       {uri:manifestUri,name:'Bernard-mem prompt manifest',mimeType:'application/json',description:'提示 hash、版本与随包文件指纹，不含记忆正文'}]});
     if(method==='resources/templates/list')return result(id,{resourceTemplates:[]});
     if(method==='resources/read'){
       if(![promptUri,manifestUri].includes(params.uri))return fail(id,-32602,'Unknown resource');
-      const current=core.loadPromptBundle({root:config.root});
+      const current=core.loadPromptBundle({root:config.root,mode});
       const {text,...manifest}=current;
       return result(id,{contents:[{uri:params.uri,mimeType:params.uri===promptUri?'text/markdown':'application/json',text:params.uri===promptUri?text:JSON.stringify(manifest)}]});
     }
     if(method!=='tools/call')return fail(id,-32601,'Method not found');
-    if(typeof params.name!=='string'||!core.toolCatalog.some(tool=>tool.name===params.name)||params.arguments!==undefined&&!object(params.arguments))return fail(id,-32602,'Unknown tool or invalid arguments');
+    if(typeof params.name!=='string'||!catalog.some(tool=>tool.name===params.name)||params.arguments!==undefined&&!object(params.arguments))return fail(id,-32602,'Unknown tool or invalid arguments');
     try{
       const args=params.arguments||{};
-      // Explicit request_id wins inside dispatch. This fallback is stable ONLY in this connection.
-      const value=core.dispatch(store,params.name,args,{actor:'ai',client:options.client||'mcp',
-        requestId:connectionId+':'+JSON.stringify(id),signal:controller.signal});
+      const value=core.dispatch(store,params.name,args,{actor:'ai',client:options.client||'mcp',mode,signal:controller.signal});
       await result(id,{content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value,isError:false});
     }catch(error){
       await result(id,{content:[{type:'text',text:JSON.stringify({error:normalizeError(error,{effect:'unknown'})})}],isError:true});

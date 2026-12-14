@@ -1,13 +1,13 @@
 import {DatabaseSync} from 'node:sqlite';
-import {mkdirSync,lstatSync,realpathSync,existsSync} from 'node:fs';
+import {mkdirSync,realpathSync,existsSync} from 'node:fs';
 import {join,relative,isAbsolute} from 'node:path';
-import {randomUUID,createHash} from 'node:crypto';
+import {createHash} from 'node:crypto';
 import {failure} from './errors.js';
 import {ownedPath} from './tool-paths.js';
 import {topicPattern,compileTopicExpression} from './query.js';
 import {saveMatter,searchMatters,readMatter,type MatterWrite} from './matters.js';
 import {saveAsset,searchAssets,readAsset,deleteAsset,type AssetWrite} from './assets.js';
-import {recordEvent,listEvents,usageStats,auditKnowledge,type Observation,type AuditOptions} from './observation.js';
+import {recordEvent,listEvents,usageStats,auditKnowledge,consolidationCheck,consolidationPlan,markConsolidation,type Observation,type AuditOptions,type ConsolidationOptions,type ConsolidationPhase} from './observation.js';
 export type DocumentKind='knowledge'|'notebook';
 export type MemoryTopic={name:string;introduction:string|null};
 export type MemoryWrite={id:string;kind:DocumentKind;title:string;topics:string[];introduction:string;body:string;source_ids?:string[]};
@@ -20,7 +20,12 @@ export const KNOWLEDGE_BODY_SOFT_CHARS=4500;
 export const NOTEBOOK_BODY_SOFT_CHARS=6000;
 export const NOTEBOOK_APPEND_MIN_OLD_CHARS=1500;
 export const NOTEBOOK_APPEND_MIN_GROWTH_CHARS=100;
+export const DOCUMENT_TOPICS_SOFT_MAX=5;
 export const MATTER_BODY_MAX_CHARS=80000;
+export function topicCountWarning(topicCount:number){
+  if(topicCount<DOCUMENT_TOPICS_SOFT_MAX)return undefined;
+  return `当前挂载了${topicCount}个Topic（建议≤${DOCUMENT_TOPICS_SOFT_MAX-1}个粗路由核心标签）；请核对是否职责过杂需要按职责拆条，或收紧为粗路由Topic并用introduction承接细路由（极少数全局横切红线除外）。`;
+}
 export function isSuspectedAppend(oldBody:string,newBody:string):boolean {
   const oldTrim=oldBody.trim(),newTrim=newBody.trim();
   const growth=newTrim.length-oldTrim.length;
@@ -77,10 +82,7 @@ export class MemoryStore {
     this.readOnly=options.mode==='read-only';
     if(!existsSync(root)){if(this.readOnly||options.create===false)failure('MEMORY_NOT_INITIALIZED','记忆根尚未初始化。');mkdirSync(root,{recursive:true,mode:0o700});}
     this.root=realpathSync(root);
-    const filename=checkedPath(this.root,join(this.root,'memory.sqlite'));
-    for(const file of [filename,filename+'-wal',filename+'-shm',filename+'-journal'])if(existsSync(file)){
-      const stat=lstatSync(file);if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)failure('MEMORY_PATH_INVALID','记忆数据库或辅助文件不是独占普通文件。');
-    }
+    const filename=join(this.root,'memory.sqlite');
     if(!existsSync(filename)&&(this.readOnly||options.create===false))failure('MEMORY_NOT_INITIALIZED','记忆库尚未初始化。');
     this.db=new DatabaseSync(filename,{readOnly:this.readOnly});
     this.db.exec('PRAGMA busy_timeout=5000');
@@ -103,15 +105,21 @@ export class MemoryStore {
   }
   writable(){if(this.readOnly)failure('MEMORY_READ_ONLY','当前记忆接入只读。');}
   table(name:string){return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);}
-  transact<T>(receipt:string,payload:unknown,write:()=>T):T {
-    this.writable();text(receipt,'request_id',512);const hash=sha(payload);
+  transact<T>(receipt:string|undefined,payload:unknown,write:()=>T):T {
+    this.writable();
+    if(receipt!==undefined)text(receipt,'request_id',512);
+    const hash=receipt!==undefined?sha(payload):undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try{
-      const prior=this.db.prepare('SELECT response FROM receipts WHERE id=?').get(receipt);
-      if(prior){const known=this.db.prepare('SELECT hash FROM request_payloads WHERE id=?').get(receipt);if(!known||known.hash!==hash)failure('IDEMPOTENCY_CONFLICT','同一请求ID不能用于不同内容。');this.db.exec('COMMIT');return JSON.parse(String(prior.response)) as T;}
+      if(receipt!==undefined){
+        const prior=this.db.prepare('SELECT response FROM receipts WHERE id=?').get(receipt);
+        if(prior){const known=this.db.prepare('SELECT hash FROM request_payloads WHERE id=?').get(receipt);if(!known||known.hash!==hash)failure('IDEMPOTENCY_CONFLICT','同一请求ID不能用于不同内容。');this.db.exec('COMMIT');return JSON.parse(String(prior.response)) as T;}
+      }
       const response=write();
-      this.db.prepare('INSERT INTO receipts VALUES(?,?)').run(receipt,JSON.stringify(response));
-      this.db.prepare('INSERT INTO request_payloads VALUES(?,?)').run(receipt,hash);
+      if(receipt!==undefined){
+        this.db.prepare('INSERT INTO receipts VALUES(?,?)').run(receipt,JSON.stringify(response));
+        this.db.prepare('INSERT INTO request_payloads VALUES(?,?)').run(receipt,hash!);
+      }
       this.db.exec('COMMIT');return response;
     }catch(error){this.db.exec('ROLLBACK');throw error;}
   }
@@ -129,7 +137,7 @@ export class MemoryStore {
     const names=new Set(definitions.keys());for(const table of ['memories','matters','assets'])if(this.table(table))for(const row of this.db.prepare(`SELECT DISTINCT topic.value AS name FROM ${table} AS m,json_each(m.data,'$.topics') AS topic WHERE topic.type='text'`).all())names.add(String(row.name));
     return [...names].sort().map(name=>({name,introduction:definitions.get(name)??null}));
   }
-  saveTopic(name:string,introduction:string,receipt:string=randomUUID()){this.writable();if(typeof name!=='string'||name.length>200||!topicPattern.test(name))failure('MEMORY_TOPIC_INVALID','Topic名称必须形如system#bernard且最多200字符。',{field:'topic'});
+  saveTopic(name:string,introduction:string,receipt?:string){this.writable();if(typeof name!=='string'||name.length>200||!topicPattern.test(name))failure('MEMORY_TOPIC_INVALID','Topic名称必须形如system#bernard且最多200字符。',{field:'topic'});
     if(typeof introduction!=='string'||!introduction.trim()||/[\r\n]/.test(introduction)||introduction.trim().length>600)failure('MEMORY_TOPIC_INTRODUCTION_REQUIRED','Topic介绍必须是非空单行，最多600字符。',{field:'introduction'});
     const value=introduction.trim();
     return this.transact(receipt,{op:'save_topic',name,introduction:value},()=>{this.db.prepare('INSERT INTO memory_topics VALUES(?,?) ON CONFLICT(name) DO UPDATE SET introduction=excluded.introduction').run(name,value);return {name,introduction:value,saved:true};});}
@@ -144,7 +152,7 @@ export class MemoryStore {
     const matcher=new RegExp('(^|[^a-z0-9_#-])'+escaped+'(?=$|[^a-z0-9_-])');
     return this.db.prepare('SELECT name,introduction FROM memory_topics WHERE name<>? ORDER BY name').all(name).filter(row=>matcher.test(String(row.introduction||''))).map(row=>String(row.name));
   }
-  deleteTopic(name:string,receipt:string=randomUUID()){
+  deleteTopic(name:string,receipt?:string){
     this.writable();if(typeof name!=='string'||name.length>200||!topicPattern.test(name))failure('MEMORY_TOPIC_INVALID','Topic名称必须形如system#bernard且最多200字符。',{field:'topic'});
     return this.transact(receipt,{op:'delete_topic',name},()=>{
       const refs=this.topicReferences(name);
@@ -156,7 +164,7 @@ export class MemoryStore {
       return {name,deleted:true,...(mentioned.length?{mentioned_in_topics:mentioned}:{})};
     });
   }
-  replaceTopic(oldName:string,targets:string[],receipt:string=randomUUID()){
+  replaceTopic(oldName:string,targets:string[],receipt?:string){
     this.writable();
     if(typeof oldName!=='string'||oldName.length>200||!topicPattern.test(oldName))failure('MEMORY_TOPIC_INVALID','旧 Topic 名称必须形如system#bernard且最多200字符。',{field:'topic'});
     if(!Array.isArray(targets)||!targets.length||targets.length>20||targets.some(topic=>typeof topic!=='string'||topic.length>200||!topicPattern.test(topic)))failure('MEMORY_TOPIC_INVALID','目标 topics 必须为 1-20 个有效标签。',{field:'topics'});
@@ -228,7 +236,7 @@ export class MemoryStore {
   }
   read(id:string,offset=0,limit=10000){documentId(id);page(offset);if(!page(limit,20000))failure('MEMORY_PAGINATION_INVALID','limit必须大于零。');
     const row=this.db.prepare('SELECT data FROM memories WHERE id=?').get(id);if(!row)failure('MEMORY_NOT_FOUND','知识不存在，请先检索。');const value:Revision=JSON.parse(String(row.data)),body=unicodeSlice(value.body,offset,limit);return {...value,body,...paginationMeta(value.body.length,offset,body.length)};}
-  remember(input:MemoryWrite,receipt:string=randomUUID()){
+  remember(input:MemoryWrite,receipt?:string){
     this.writable();if(!['knowledge','notebook'].includes(input.kind))failure('MEMORY_KIND_INVALID','知识分层无效。');
     this.checkDocument(
       input,
@@ -241,11 +249,13 @@ export class MemoryStore {
       const value:Revision={...input,topics:[...new Set(input.topics)].sort(),source_ids:[...new Set(input.source_ids??old?.source_ids??[])],revision:this.nextRevision(input.id),updated:Date.now()};
       const data=JSON.stringify(value);if(Buffer.byteLength(data)>1024*1024)failure('MEMORY_RECORD_TOO_LARGE','单条记忆序列化总大小超过1MiB读取上限。');this.db.prepare('INSERT INTO memories VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,data=excluded.data').run(input.id,value.revision,data);
       this.db.prepare('INSERT INTO revisions VALUES(?,?,?)').run(input.id,value.revision,data);
-      const warning=bodySizeWarning(value.kind,value.body.length,old?.body,value.body);
-      return {id:value.id,revision:value.revision,saved:true,...(warning?{body_chars:value.body.length,warning}:{})};
+      const bodyWarning=bodySizeWarning(value.kind,value.body.length,old?.body,value.body);
+      const topicWarning=topicCountWarning(value.topics.length);
+      const warning=[bodyWarning,topicWarning].filter(Boolean).join('\n');
+      return {id:value.id,revision:value.revision,saved:true,...(bodyWarning?{body_chars:value.body.length}:{}),...(topicWarning?{topic_count:value.topics.length}:{}),...(warning?{warning}:{})};
     });
   }
-  delete(id:string,receipt:string=randomUUID()){
+  delete(id:string,receipt?:string){
     this.writable();documentId(id);
     return this.transact(receipt,{op:'delete',entity:'knowledge',id},()=>{
       const row=this.db.prepare('SELECT revision,data FROM memories WHERE id=?').get(id);
@@ -256,7 +266,7 @@ export class MemoryStore {
     });
   }
   revisions(id:string):Revision[]{documentId(id);return this.db.prepare('SELECT data FROM revisions WHERE id=? ORDER BY revision').all(id).map(row=>JSON.parse(String(row.data)));}
-  restore(id:string,revision:number,receipt:string=randomUUID()){
+  restore(id:string,revision:number,receipt?:string){
     this.writable();documentId(id);const row=this.db.prepare('SELECT data FROM revisions WHERE id=? AND revision=?').get(id,revision);if(!row)failure('MEMORY_REVISION_NOT_FOUND','历史版本不存在。');
     const old=JSON.parse(String(row.data)) as Revision;
     return this.transact(receipt,{op:'restore',id,revision},()=>{
@@ -278,6 +288,9 @@ export class MemoryStore {
   listEvents(offset=0,filter:Record<string,string>={}){return listEvents(this,offset,filter);}
   usageStats(){return usageStats(this);}
   auditKnowledge(options:AuditOptions={}){return auditKnowledge(this,options);}
+  consolidationCheck(options:ConsolidationOptions={}){return consolidationCheck(this,options);}
+  consolidationPlan(options:ConsolidationOptions={}){return consolidationPlan(this,options);}
+  markConsolidation(phase:ConsolidationPhase,summary?:string,meta:{actor?:'ai'|'human'|'system';client?:string;session?:string;turn?:string}={},receipt?:string){return markConsolidation(this,phase,summary,meta,receipt);}
   metric(value:unknown){this.writable();this.db.prepare('INSERT INTO metrics(data) VALUES(?)').run(JSON.stringify(value));}
   close(){this.db.close();}
 }
