@@ -1,162 +1,112 @@
 # Bernard-mem (`@bernard/mem`)
 
-独立、本地优先、跨 AI 客户端共享的长期记忆内核、CLI、MCP 服务与原生宿主适配包。
+**English** | [简体中文](README.zh-CN.md)
 
-`Bernard-mem` 基于 Node.js `>= 22.19` 内置 `node:sqlite` 构建，**零运行时外部依赖**。它既作为 Bernard 的共享记忆子模块（`core/bernard-mem`），也可以独立安装并同时接入 **Pi**、**Codex**、**Claude Code**、**Antigravity（桌面 / IDE / CLI）** 或任意标准 MCP 客户端，让多个 AI 工具围绕同一份显式指定的本地记忆库协作，同时保持各自的认证、权限与会话完全隔离。
+[![Node.js >= 22.19](https://img.shields.io/badge/Node.js-%3E%3D22.19-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Zero Runtime Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-0-0A7EA4)](#why-bernard-mem)
+[![Storage: node:sqlite](https://img.shields.io/badge/Storage-node%3Asqlite-003B57?logo=sqlite&logoColor=white)](#architecture-overview)
+[![Protocol: MCP stdio](https://img.shields.io/badge/Protocol-MCP%20stdio-6E40C9)](#mcp-tool-contract)
+[![Clients: Claude Code · Codex · Antigravity · Pi](https://img.shields.io/badge/Clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Pi-111827)](#quick-start)
 
----
+**Local-first, zero-dependency shared long-term memory MCP server, CLI, and native host harness for AI coding agents.**
 
-## 一、整体设计
+`Bernard-mem` gives **Claude Code**, **OpenAI Codex**, **Antigravity (Desktop / IDE / CLI)**, **Pi**, and any standard **Model Context Protocol (MCP)** client a single explicit local SQLite memory store — with **no Docker, no vector database, no cloud API, and strict boundary isolation**. Built on Node.js `>= 22.19` native `node:sqlite`, it runs both standalone and as the shared memory submodule (`core/bernard-mem`) of [Bernard](https://github.com/alexivy/Bernard).
 
-### 1. 设计原则
-
-- **显式单一真源**：所有记忆以单一 SQLite 数据库（`<MEMORY_ROOT>/memory.sqlite`）为唯一真源；记忆根必须通过 `--root` 或 `BERNARD_MEM_MEMORY_ROOT` 显式给出绝对路径，**绝不从客户端类型、当前工作目录或 `HOME` 自动推断**。
-- **跨端共享记忆，不共享边界**：不同 AI 客户端指向同一个 `MEMORY_ROOT` 即可共享知识、事项记忆与工具资产，但各自的登录凭据、沙箱权限、对话历史和私有配置互不影响。
-- **不替代聊天归档**：`Bernard-mem` 专注沉淀可复用的长期知识、事项上下文和工具资产，不承担完整聊天原文归档或全文检索；来源记录只保存摘要/引用，不写入聊天正文或凭据。
-- **记忆是参考资料，不是当前授权**：注入给模型的协议明确约束——历史知识、偏好、工具与过往记录仅作参考，不能覆盖当前用户指令、宿主权限与安全边界；保存脚本或 Skill 也不等于自动执行。
-- **默认克制、按需加载**：通过“Topic 目录 → 元数据检索 → 按 ID 分页读正文”的两段式召回控制上下文开销，并内置正文体积守门与离线整理工具，防止记忆库随时间膨胀退化。
-
-### 2. 架构总览
-
-```text
-+-------------------------------------------------------------------------+
-| AI Clients & Hosts                                                      |
-|  Pi (@bernard/mem/pi) | Codex (MCP+Hooks) | Claude Code (MCP+Hooks)     |
-|  Antigravity (Native Plugin) | Generic MCP Client | Bernard main/branch |
-+------------------------------------+------------------------------------+
-                                     |
-                   CLI / MCP stdio / Native Hooks / ESM API
-                                     v
-+-------------------------------------------------------------------------+
-| Adapter Layer (bin/bernard-mem.mjs, adapters/)                          |
-|  - mcp.mjs: newline-delimited MCP stdio server (read-write / read-only) |
-|  - hooks.mjs + harnesses/*: SessionStart / SubagentStart fail-closed    |
-|  - config.mjs: export TOML / JSON / Antigravity plugin bundle           |
-|  - pi.mjs: native Pi extension registration                             |
-+------------------------------------+------------------------------------+
-                                     |
-                                     v
-+-------------------------------------------------------------------------+
-| Memory Kernel (src/ -> dist/)                                           |
-|  - protocol.ts: toolCatalog / readonlyToolCatalog / dispatch / validate |
-|  - memory.ts / matters.ts / assets.ts: SQLite CRUD, revisions, guards   |
-|  - query.ts: Topic boolean expression engine (& | ! ())                 |
-|  - observation.ts: AI read/write telemetry, audit & consolidation plan  |
-|  - prompts.ts + prompts/: charter, bindings, read-only protocol         |
-+------------------------------------+------------------------------------+
-                                     |
-                                     v
-+-------------------------------------------------------------------------+
-| Explicit Memory Root (<BERNARD_MEM_MEMORY_ROOT>)                        |
-|  - memory.sqlite   (knowledge, revisions, matters, topics, observations)|
-|  - tools/<id>/     (versioned reusable scripts, templates, skills)      |
-+-------------------------------------------------------------------------+
-```
-
-### 3. 数据模型与检索机制
-
-`Bernard-mem` 管理三类核心实体与一套 Topic 路由体系：
-
-| 实体 | 用途 | 关键特性 |
-| --- | --- | --- |
-| `knowledge` / `notebook` | 长期知识与参考笔记（两者可信度相同，按预计使用频率分层） | 全量覆盖写入、自动递增修订号、支持 `revisions`/`restore` 回滚与软删恢复、支持按需导出 Markdown |
-| `matter` | 跨会话事项记忆（独立于任何 Agent 调度器的任务账本） | 状态机 `pending / processing / paused / blocked / completed / cancelled / failed`；不支持删除，放弃时置 `cancelled` |
-| `tool` | 经验证的可复用工具资产（`script` / `template` / `skill`） | 实际文件落在 `<MEMORY_ROOT>/tools/<id>/`，支持多文件（含 `SKILL.md` 及附属文件）与 `verification` 记录；保存不自动执行 |
-| `topics` | 粗粒度路由标签目录 | 每条标签带单行 `introduction`（可附条件关联提示 `关联：条件→topic`），支持 `save_topic`、`delete_topic`（仅孤儿标签）、`replace_topic`（原子合并/重命名） |
-
-**两段式检索与布尔过滤**：
-1. 先调用 `topics` 浏览标签简介，确定相关领域；
-2. 用 `search` 只查元数据（`id`、`title`、`topics`、`introduction`），多 `topics` 默认 AND，复杂过滤使用 `expression`（支持 `&`、`|`、`!` 与括号）；
-3. 选定条目后按 `id` 调用 `read` 获取正文；超长内容分页返回并在截断时给出 `truncated: true` 与 `next_offset` 提示。
-
-### 4. 在线守门与离线整理
-
-为避免知识库退化成“只增不减的流水账”，内核提供在线提醒与离线整理双闭环：
-
-- **写入体积与标签守门**：
-  - `knowledge` 正文硬上限 **8,000 字符**，超过 **4,500 字符** 返回整理提醒；
-  - `notebook` 不设字符硬上限（受 1 MiB 序列化上限约束），超过 **6,000 字符** 或检测到疑似“仅末尾追加而不修订旧段”时返回提醒；
-  - 单篇文档挂载 **≥ 5 个 Topic** 时提醒收紧为 2–4 个核心粗路由标签。
-- **基于真实热度的观测与离线整理**：
-  - `bernard_mem_context` 提供 `stats`、`events`、`audit`、`consolidation_check`（按间隔/写入量/读取量/热门候选判断是否需要整理）、`consolidation_plan`（输出优先待整理条目与具体操作步骤）；
-  - 统计口径严格区分 AI 正文返回（`body_returned`）、元数据命中（`metadata_hit`）与人工读写/导出，且明确不将 `body_returned` 等同于“模型已采纳”；
-  - 整理前后通过 `mark_consolidation`（`start` / `complete` / `abort`）记录整理锁与完成水位线。
-
-### 5. 一等只读模式与 Fail-Closed Hook
-
-- **一等只读模式**：通过 `--read-only` 或 `BERNARD_MEM_READ_ONLY=true` 启动时：
-  - 仅暴露 `readonlyToolCatalog`（`bernard_mem_memory` 仅允许 `topics`、`search`、`read`、`revisions`，关闭 `bernard_mem_context` 与全部写/删/整理操作）；
-  - SQLite 连接与 `dispatch` 双层拦截写请求；
-  - 注入轻量的 `prompts/readonly.md`，引导只读工作分支将高价值新知识或工具候选附在汇报末尾，交由具备写权的主控 Agent 统一审阅入库。
-- **原生生命周期 Hook（Fail-Closed）**：
-  - Codex / Claude Code 支持 `SessionStart`（`startup` / `resume` / `clear` / `compact`）与 `SubagentStart`；Antigravity 支持 `SessionStart`；
-  - 随包方法论提示词（`prompts/charter/principles.md`、`prompts/charter/evolution-policy.md`、`prompts/bindings.md` 或 `prompts/readonly.md`）在会话启动时一次性注入；若记忆库不可达或基础提示加载失败，Hook 返回宿主原生终止信封（Codex/Claude 为 `continue: false`，Antigravity 为 `terminationBehavior: "terminate"`），不静默绕过。
-
-### 6. 目录结构
-
-- `src/`：TypeScript 核心源码（存储、协议校验、Topic 表达式引擎、观测与整理、提示词装配、安全路径校验），编译至 `dist/`。
-- `adapters/`：MCP stdio 服务、Pi 扩展、CLI 配置导出与各宿主 Harness（`antigravity`、`claude`、`codex`、`session-hook`）。
-- `bin/bernard-mem.mjs`：独立 CLI 入口。
-- `prompts/`：随包方法论章程、读写协议与只读协议文档。
-- `tests/`：各宿主适配器、维护操作与只读模式自动化测试。
+[Why Bernard-mem?](#why-bernard-mem) · [Quick Start](#quick-start) · [Architecture](#architecture-overview) · [Anti-Bloat & Consolidation](#anti-bloat-write-guardrails--heat-based-consolidation) · [Read-Only & Hooks](#first-class-read-only-mode--fail-closed-lifecycle-hooks) · [CLI & MCP Reference](#cli-reference--daily-maintenance) · [FAQ](#faq)
 
 ---
 
-## 二、部署与使用方法
+## Why Bernard-mem?
 
-### 1. 环境要求与安装构建
+Most AI coding agents forget everything between sessions — or trap your working knowledge inside one vendor's history. Heavy memory stacks often pull in Docker, vector databases, embedding APIs, and opaque RAG retrieval that silently bloats context windows.
 
-- **Node.js**：`>= 22.19.0`（需内置 `node:sqlite`）
-- **npm**：安装开发依赖（仅 `typescript` 与 `@types/node`，无运行时依赖）
+`Bernard-mem` takes a deterministic, local-first engineering approach:
+
+- **Zero runtime dependencies**: Built purely on Node.js `>= 22.19` built-in `node:sqlite`. No Docker containers, no Python virtualenvs, no vector database, and no external API keys.
+- **Cross-client shared memory, isolated trust boundaries**: Point Claude Code, Codex, Antigravity, Pi, and any MCP client at the same explicit `--root` (`BERNARD_MEM_MEMORY_ROOT`). They share structured knowledge, active matters, and verified tool assets while keeping login credentials, sandboxes, permissions, and chat logs strictly separate.
+- **Two-stage deterministic recall (no black-box RAG bloat)**: Browse lightweight `topics` -> filter metadata with boolean expressions (`&`, `|`, `!`, `()`) -> paginated `read` by document ID. Models pull only the exact documents needed instead of stuffing fuzzy top-K chunks into every prompt.
+- **Built-in anti-bloat guardrails & heat-based consolidation**: Online write guards enforce document size limits, warn on append-only drift and over-tagging, and pair with real AI read/write telemetry (`stats`, `audit`, `consolidation_check`, `consolidation_plan`) so memory stays sharp instead of decaying into an unmaintainable log.
+- **First-class read-only mode & fail-closed lifecycle hooks**: Give subagents or restricted workers `--read-only` access (enforced at both MCP tool catalog and SQLite/dispatch layers), and inject bundled methodology prompts via native `SessionStart` / `SubagentStart` hooks that fail closed if the store is unreachable.
+- **Versioned revisions & reusable tool/skill assets**: Every knowledge update preserves full revision history with `revisions` and `restore`, alongside versioned local `script`, `template`, and `SKILL.md` assets stored safely under `<MEMORY_ROOT>/tools/<id>/`.
+
+### How It Compares
+
+| Capability | Bernard-mem | Cloud / Vector RAG Memory | Raw Markdown / Chat Logs |
+| --- | --- | --- | --- |
+| Local-first, zero external runtime deps | Yes (`node:sqlite` only) | Usually needs Docker, vector DB, or cloud API | Yes |
+| Shared across Claude Code, Codex, Antigravity, Pi & MCP | Yes (native MCP + hooks + plugin export) | Partial / adapter-dependent | Manual copy-paste |
+| Deterministic, token-efficient recall | Two-stage topic/boolean metadata + paginated read | Fuzzy top-K chunk injection | Manual search or full-file dumps |
+| Built-in anti-bloat & heat-based cleanup | Write size/tag guards + `audit` / `consolidation_plan` | Rare; embeddings grow unbounded | Manual cleanup |
+| First-class read-only mode for subagents | Yes (catalog + SQLite + dispatch + read-only prompt) | Rare | File-permission hacks |
+| Revision history & rollback | Built-in (`revisions` / `restore` / soft delete) | Varies | External Git only |
+
+---
+
+## Quick Start
+
+### 1. Prerequisites & Build
+
+- **Node.js**: `>= 22.19.0` (required for built-in `node:sqlite`)
+- **npm**: installs dev-only dependencies (`typescript` and `@types/node`; **0 runtime dependencies**)
 
 ```sh
+git clone https://github.com/alexivy/Bernard-mem.git
+cd Bernard-mem
 npm install
 npm run build
 npm run check
 npm test
 ```
 
-> 作为 `Bernard` 子模块使用时，根目录 `./install.sh` 会自动执行 `build:memory`，无需单独手动编译。
+> When used as a submodule inside [Bernard](https://github.com/alexivy/Bernard), the root `./install.sh` automatically runs `build:memory`.
 
-### 2. 初始化共享记忆库与自检
+### 2. Initialize an Explicit Shared Memory Root
 
-选择一个**固定、绝对路径**作为共享记忆目录（不要放在源码仓库内）：
+Choose a **fixed, absolute path** outside your source repositories:
 
 ```sh
-# 显式初始化记忆库（仅 init 会创建新库；其余读写命令默认要求库已存在）
+# Explicitly create/open the shared SQLite memory store
+# (Only `init` creates a new store; all other commands require an existing store)
 node bin/bernard-mem.mjs init --root /absolute/path/to/my-memory
 
-# 只读自检：验证随包提示词、SQLite 结构与工具目录（不写入观测事件）
+# Read-only health check: validates bundled prompts, SQLite schema, and tools dir
 node bin/bernard-mem.mjs doctor --root /absolute/path/to/my-memory
 ```
 
-也可以通过环境变量代替 `--root`：
+You can also pass the root via environment variable instead of `--root`:
 
 ```sh
 export BERNARD_MEM_MEMORY_ROOT=/absolute/path/to/my-memory
 node bin/bernard-mem.mjs doctor
 ```
 
-### 3. 接入各类 AI 客户端
+### 3. Connect Your AI Clients
 
-`config` 命令只将配置模板或插件目录导出到你显式指定的 `--output` 路径，**绝不自动扫描或改写用户的全局配置与 Hook 信任设置**；导出后请按各客户端文档自行合并或安装。
+The `config` command only writes templates or plugin bundles to the `--output` path you explicitly choose. It **never scans or mutates global user configs or hook trust settings**; review and merge/install the generated output according to your client's docs.
 
-#### Antigravity（桌面 / IDE / CLI）
+#### Claude Code (MCP + Hooks)
 
-导出原生插件目录（包含 `plugin.json`、`mcp_config.json`、`hooks.json`）：
+Claude Code stores MCP and Hook configurations in separate files — export and merge each:
 
 ```sh
+# Export MCP server config (merge into .mcp.json or ~/.claude.json)
 node bin/bernard-mem.mjs config \
-  --client antigravity \
+  --client claude \
+  --section mcp \
   --root /absolute/path/to/my-memory \
-  --output /absolute/path/to/antigravity-plugin/bernard-mem
+  --output /tmp/claude-mcp.json
+
+# Export SessionStart / SubagentStart hooks (merge into settings.json)
+node bin/bernard-mem.mjs config \
+  --client claude \
+  --section hooks \
+  --root /absolute/path/to/my-memory \
+  --output /tmp/claude-hooks.json
 ```
 
-然后将该插件目录放入 Antigravity 插件目录并在客户端启用即可同时生效 MCP 工具与 `SessionStart` 协议注入。
+#### OpenAI Codex (MCP + Hooks)
 
-#### Codex
-
-导出包含 MCP 与 Hooks（`SessionStart` / `SubagentStart`）的 TOML 配置片段：
+Export a TOML snippet covering MCP and `SessionStart` / `SubagentStart` hooks:
 
 ```sh
 node bin/bernard-mem.mjs config \
@@ -166,92 +116,224 @@ node bin/bernard-mem.mjs config \
   --output /tmp/codex-bernard-mem.toml
 ```
 
-也可单独导出 `--section mcp` 或 `--section hooks`，按需合并到目标 `config.toml`。
+Use `--section mcp` or `--section hooks` to export only one section and merge it into your `config.toml`.
 
-#### Claude Code
+#### Antigravity (Desktop / IDE / CLI)
 
-Claude Code 的 MCP 配置与 Hooks 配置分属不同文件，请分别导出后合并：
+Export a native Antigravity plugin directory (`plugin.json`, `mcp_config.json`, `hooks.json`):
 
 ```sh
-# 导出 MCP 配置（合并到 .mcp.json 或 ~/.claude.json）
 node bin/bernard-mem.mjs config \
-  --client claude \
-  --section mcp \
+  --client antigravity \
   --root /absolute/path/to/my-memory \
-  --output /tmp/claude-mcp.json
-
-# 导出 Hooks 配置（合并到 settings.json）
-node bin/bernard-mem.mjs config \
-  --client claude \
-  --section hooks \
-  --root /absolute/path/to/my-memory \
-  --output /tmp/claude-hooks.json
+  --output /absolute/path/to/antigravity-plugin/bernard-mem
 ```
 
-#### 只读模式接入（用于执行分支或受限客户端）
+Place the exported directory in your Antigravity plugins folder and enable it to activate both MCP tools and `SessionStart` protocol injection.
 
-在上述任意 `config` 或 `mcp` 命令中追加 `--read-only`：
+#### Generic MCP Clients (stdio)
+
+Run the newline-delimited MCP stdio server directly in any MCP-compatible host:
 
 ```sh
-# 以只读 MCP stdio 模式启动
+node bin/bernard-mem.mjs mcp --root /absolute/path/to/my-memory --client my-mcp-client
+```
+
+#### Read-Only Mode (for Subagents & Restricted Workers)
+
+Append `--read-only` (or set `BERNARD_MEM_READ_ONLY=true`) on any `mcp` or `config` command:
+
+```sh
+# Start a read-only MCP stdio server
 node bin/bernard-mem.mjs mcp --root /absolute/path/to/my-memory --read-only --client worker
 
-# 导出只读 Antigravity 插件或 Codex/Claude 配置
-node bin/bernard-mem.mjs config --client codex --section all --root /absolute/path/to/my-memory --read-only --output /tmp/codex-ro.toml
+# Export a read-only Codex, Claude, or Antigravity config
+node bin/bernard-mem.mjs config \
+  --client codex \
+  --section all \
+  --root /absolute/path/to/my-memory \
+  --read-only \
+  --output /tmp/codex-ro.toml
 ```
 
-#### Pi 与 Node.js 程序化接入
+#### Pi & Programmatic Node.js ESM API
 
-包导出以下子路径：
+`@bernard/mem` exports clean ESM subpaths:
 
-- `@bernard/mem`：核心 `MemoryStore`、`dispatch`、`toolCatalogForMode`、`assemblePrompt` 等；
-- `@bernard/mem/query`：Topic 布尔表达式解析与匹配；
-- `@bernard/mem/pi`：Pi 扩展适配层；
-- `@bernard/mem/mcp`：MCP stdio 服务启动函数；
-- `@bernard/mem/hooks` 与 `@bernard/mem/antigravity`：原生 Hook 与 Antigravity 插件构造器。
+- `@bernard/mem`: core `MemoryStore`, `dispatch`, `toolCatalogForMode`, `assemblePrompt`, etc.
+- `@bernard/mem/query`: topic boolean expression parser and matcher
+- `@bernard/mem/pi`: native Pi extension adapter
+- `@bernard/mem/mcp`: MCP stdio server launcher
+- `@bernard/mem/hooks` & `@bernard/mem/antigravity`: native lifecycle hook handlers and Antigravity plugin builder
 
-### 4. 日常 CLI 操作与维护
+---
+
+## Architecture Overview
+
+```text
++-----------------------------------------------------------------------------+
+| AI Clients & Hosts                                                          |
+|  Claude Code (MCP+Hooks) | OpenAI Codex (MCP+Hooks) | Pi (@bernard/mem/pi)  |
+|  Antigravity (Native Plugin) | Generic MCP Client | Bernard main/branch     |
++--------------------------------------+--------------------------------------+
+                                       |
+                     CLI / MCP stdio / Native Hooks / ESM API
+                                       v
++-----------------------------------------------------------------------------+
+| Adapter Layer (bin/bernard-mem.mjs, adapters/)                              |
+|  - mcp.mjs: newline-delimited MCP stdio server (read-write / read-only)     |
+|  - hooks.mjs + harnesses/*: SessionStart / SubagentStart fail-closed        |
+|  - config.mjs: export TOML / JSON / Antigravity native plugin bundle        |
+|  - pi.mjs: native Pi extension registration                                 |
++--------------------------------------+--------------------------------------+
+                                       |
+                                       v
++-----------------------------------------------------------------------------+
+| Memory Kernel (src/ -> dist/)                                               |
+|  - protocol.ts: toolCatalog / readonlyToolCatalog / dispatch / validate     |
+|  - memory.ts / matters.ts / assets.ts: SQLite CRUD, revisions, write guards |
+|  - query.ts: Topic boolean expression engine (& | ! ())                     |
+|  - observation.ts: AI read/write telemetry, audit & consolidation plan      |
+|  - prompts.ts + prompts/: charter, bindings, read-only protocol             |
++--------------------------------------+--------------------------------------+
+                                       |
+                                       v
++-----------------------------------------------------------------------------+
+| Explicit Memory Root (<BERNARD_MEM_MEMORY_ROOT>)                            |
+|  - memory.sqlite   (knowledge, revisions, matters, topics, observations)    |
+|  - tools/<id>/     (versioned reusable scripts, templates, skills)          |
++-----------------------------------------------------------------------------+
+```
+
+### Core Design Principles
+
+1. **Explicit single source of truth**: Every memory record lives in a single SQLite database (`<MEMORY_ROOT>/memory.sqlite`). The root must be provided explicitly as an absolute path via `--root` or `BERNARD_MEM_MEMORY_ROOT` — **never inferred from client type, current working directory, or `$HOME`**.
+2. **Shared memory without shared boundaries**: Different AI clients share knowledge, matter state, and verified tool assets by pointing at the same `MEMORY_ROOT`, while auth tokens, sandbox rules, permissions, and conversation histories remain completely isolated.
+3. **Not a chat log archive**: `Bernard-mem` stores distilled, reusable long-term knowledge, cross-session task context, and verified tool assets — never full raw chat transcripts or credentials.
+4. **Memory is reference data, never authorization**: Bundled model protocols explicitly state that historical knowledge, preferences, matters, and saved tools are reference material only. They cannot override current user instructions, host permissions, or security boundaries, and saving a script or `SKILL.md` never triggers execution.
+5. **Restraint by default, on-demand loading**: Two-stage recall (`topics` -> metadata `search` -> paginated `read`) paired with write guardrails and offline consolidation keeps context usage tight and prevents long-term memory degradation.
+
+### Data Model: Knowledge, Matters, Tools & Topics
+
+| Entity | Purpose | Key Capabilities |
+| --- | --- | --- |
+| `knowledge` / `notebook` | Long-term knowledge and reference notes (same trust bar, tiered by expected usage frequency) | Full-replace writes with auto-incrementing revisions, `revisions`/`restore` rollback, soft-delete recovery, on-demand Markdown export |
+| `matter` | Cross-session task ledger independent of any specific agent scheduler | State machine: `pending / processing / paused / blocked / completed / cancelled / failed`; non-deletable (set `cancelled` when abandoned) |
+| `tool` | Verified reusable tool assets (`script` / `template` / `skill`) | Stored under `<MEMORY_ROOT>/tools/<id>/`, supports multi-file bundles (including `SKILL.md` + supporting files) and `verification` records; saving never auto-executes |
+| `topics` | Coarse-grained routing taxonomy | Each topic carries a single-line `introduction` (with optional conditional cross-links), managed via `save_topic`, `delete_topic` (orphans only), and `replace_topic` (atomic merge/rename) |
+
+### Two-Stage Deterministic Recall & Boolean Topic Expressions
+
+1. Call `topics` to inspect the compact routing catalog and select relevant tags.
+2. Call `search` to retrieve **metadata only** (`id`, `title`, `topics`, `introduction`). Passing multiple `topics` applies logical `AND`; use `expression` for rich boolean queries (`&`, `|`, `!`, and parentheses).
+3. Call `read` by `id` for only the selected entries. Large documents are paginated automatically with `truncated: true` and `next_offset`.
+
+---
+
+## Anti-Bloat Write Guardrails & Heat-Based Consolidation
+
+Long-term agent memory fails when it turns into an append-only junk drawer. `Bernard-mem` enforces a dual online + offline hygiene loop:
+
+- **Online write & tagging guardrails**:
+  - `knowledge` bodies have a hard limit of **8,000 characters** and return a consolidation warning above **4,500 characters**.
+  - `notebook` entries have no hard character cap (bounded by a 1 MiB serialization limit), but warn above **6,000 characters** or when an update looks like pure append-only growth without revising outdated sections.
+  - Attaching **5 or more topics** to a single document triggers a warning encouraging 2–4 coarse routing tags.
+- **Real read-heat telemetry & offline consolidation**:
+  - `bernard_mem_context` provides `stats`, `events`, `audit`, `consolidation_check` (evaluates interval, write volume, read volume, and hot candidates), and `consolidation_plan` (ranks top documents to split, merge, or prune with concrete steps).
+  - Telemetry distinguishes AI body reads (`body_returned`), metadata hits (`metadata_hit`), and human/export access — and explicitly treats `body_returned` as delivery, not guaranteed model adoption.
+  - Cleanup sessions coordinate via `mark_consolidation` (`start` / `complete` / `abort`) with lock TTL and completion watermarks.
+
+---
+
+## First-Class Read-Only Mode & Fail-Closed Lifecycle Hooks
+
+- **First-class read-only mode** (`--read-only` or `BERNARD_MEM_READ_ONLY=true`):
+  - Exposes only `readonlyToolCatalog` (`bernard_mem_memory` allows `topics`, `search`, `read`, `revisions` only; `bernard_mem_context` and all write/delete/consolidation ops are disabled).
+  - Enforces write rejection at both the SQLite connection layer and protocol `dispatch` layer.
+  - Injects the compact `prompts/readonly.md` protocol, guiding read-only worker branches to surface high-value knowledge or tool candidates at the end of their report for a write-capable orchestrator to review and commit.
+- **Fail-closed native lifecycle hooks**:
+  - **Codex & Claude Code**: `SessionStart` (`startup` / `resume` / `clear` / `compact`) and `SubagentStart`.
+  - **Antigravity**: `SessionStart`.
+  - Bundled charter and protocol files (`prompts/charter/principles.md`, `prompts/charter/evolution-policy.md`, `prompts/bindings.md`, or `prompts/readonly.md`) are injected once at session start. If the memory store is unreachable or prompts fail to load, the hook returns the host's native stop envelope (`continue: false` for Codex/Claude; `terminationBehavior: "terminate"` for Antigravity) instead of silently continuing without memory rules.
+
+---
+
+## CLI Reference & Daily Maintenance
 
 ```sh
-# 查看完整命令帮助
+# Show full CLI help
 node bin/bernard-mem.mjs --help
 
-# 查看注入给模型的完整提示词（加 --read-only 查看只读版，--format json 输出清单与哈希）
+# Print the exact prompt injected into models (--read-only for read-only mode, --format json for manifest & hashes)
 node bin/bernard-mem.mjs prompt --root /absolute/path/to/my-memory
 
-# 直接调用工具（例如列出全部 Topic 或布尔查询知识元数据）
+# Dispatch public tools directly (e.g., list topics or run a boolean metadata search)
 node bin/bernard-mem.mjs call bernard_mem_memory '{"op":"topics"}' --root /absolute/path/to/my-memory
 node bin/bernard-mem.mjs call bernard_mem_memory '{"op":"search","entity":"knowledge","expression":"work#debugging | work#code-review"}' --root /absolute/path/to/my-memory
 
-# 人工编辑闭环：导出 JSON -> 用自己的编辑器修改 -> 通过 remember 安全保存（不直接改 SQLite）
+# Safe human editing loop: export JSON -> edit in your editor -> save through remember (never edit SQLite directly)
 node bin/bernard-mem.mjs export <doc-id> --entity knowledge --output /tmp/note.json --root /absolute/path/to/my-memory
 node bin/bernard-mem.mjs save --file /tmp/note.json --root /absolute/path/to/my-memory
 
-# 将单篇知识显式导出为 Markdown
+# Export a single knowledge document to Markdown
 node bin/bernard-mem.mjs export <doc-id> --entity knowledge --format markdown --output /tmp/note.md --root /absolute/path/to/my-memory
 
-# 观测与离线知识整理
+# Telemetry & offline memory consolidation
 node bin/bernard-mem.mjs stats --root /absolute/path/to/my-memory
 node bin/bernard-mem.mjs events --offset 0 --root /absolute/path/to/my-memory
 node bin/bernard-mem.mjs audit --limit 20 --root /absolute/path/to/my-memory
 node bin/bernard-mem.mjs consolidation-check --root /absolute/path/to/my-memory
 node bin/bernard-mem.mjs consolidation-plan --root /absolute/path/to/my-memory
-node bin/bernard-mem.mjs consolidation-mark --phase complete --summary "合并重复条目并拆分超长文档" --root /absolute/path/to/my-memory
+node bin/bernard-mem.mjs consolidation-mark --phase complete --summary "Merged duplicates and split oversized docs" --root /absolute/path/to/my-memory
 ```
 
-### 5. MCP 工具契约速查
+### MCP Tool Contract
 
-| 工具 | 读写模式可用 `op` | 只读模式可用 `op` |
+| Tool | Read-Write `op`s | Read-Only `op`s |
 | --- | --- | --- |
-| `bernard_mem_memory` | `topics`、`save_topic`、`delete_topic`、`replace_topic`、`search`、`read`、`remember`、`delete`、`revisions`、`restore`、`receipt`、`mark_consolidation` | `topics`、`search`、`read`、`revisions` |
-| `bernard_mem_context` | `status`、`stats`、`events`、`audit`、`consolidation_check`、`consolidation_plan` | 不开放 |
+| `bernard_mem_memory` | `topics`, `save_topic`, `delete_topic`, `replace_topic`, `search`, `read`, `remember`, `delete`, `revisions`, `restore`, `receipt`, `mark_consolidation` | `topics`, `search`, `read`, `revisions` |
+| `bernard_mem_context` | `status`, `stats`, `events`, `audit`, `consolidation_check`, `consolidation_plan` | Disabled |
+
+### Repository Structure
+
+- `src/`: TypeScript memory kernel (SQLite storage, protocol validation, boolean topic query engine, telemetry & consolidation, prompt assembly, safe path validation), compiled to `dist/`.
+- `adapters/`: MCP stdio server, Pi extension, CLI config exporter, and host harnesses (`antigravity`, `claude`, `codex`, `session-hook`).
+- `bin/bernard-mem.mjs`: standalone CLI entrypoint.
+- `prompts/`: bundled methodology charter, read-write bindings, and read-only protocol prompts.
+- `tests/`: automated tests for host adapters, maintenance ops, and read-only enforcement.
+
+### Exit Codes & Error Semantics
+
+- `0`: Success (in `hook` mode, `0` indicates the JSON stop/inject envelope was delivered to stdout; check envelope fields to see whether the session continues)
+- `1`: Runtime, build, or I/O failure
+- `2`: Invalid CLI arguments or tool contract payload
+- `3`: Write rejected in read-only mode
+- `4`: Memory store, target entity, or file does not exist
 
 ---
 
-## 退出码与错误语义
+## FAQ
 
-- `0`：成功（Hook 模式下 `0` 表示 JSON 信封已成功输出到 stdout，是否放行以信封字段为准）
-- `1`：运行时 / 构建 / I/O 失败
-- `2`：参数或工具契约无效
-- `3`：只读模式拒绝写入
-- `4`：记忆库、目标条目或文件不存在
+### Does Bernard-mem require Docker, Python, a vector database, or cloud API keys?
+No. `Bernard-mem` has **zero external runtime dependencies** and runs purely on Node.js `>= 22.19.0` with its built-in `node:sqlite` module. All data stays in a single local directory you control.
+
+### Can Claude Code, OpenAI Codex, Antigravity, and Pi safely share the same memory?
+Yes. Point each client at the same `--root` / `BERNARD_MEM_MEMORY_ROOT`. They share structured knowledge, matters, and tool assets while keeping credentials, sandbox permissions, and conversation histories strictly isolated per client.
+
+### How is Bernard-mem different from chat-history search or RAG memory tools?
+Instead of archiving raw transcripts or injecting fuzzy vector chunks into every turn, `Bernard-mem` stores distilled, revisioned knowledge and uses a deterministic two-stage recall (`topics` -> boolean metadata `search` -> paginated `read`). You control token budget, audit exact read heat, and prevent stale facts from silently accumulating.
+
+### How does Bernard-mem prevent long-term memory bloat?
+Writes are guarded by document size limits (`knowledge` hard cap 8,000 chars, warning at 4,500; `notebook` warning at 6,000 and append-only detection) and topic-count warnings (`>= 5` tags). Offline tools (`audit`, `consolidation_check`, `consolidation_plan`) rank high-heat or oversized entries so you and your agent can refactor them systematically.
+
+### Why must I pass an explicit `--root` path instead of auto-detecting `.memory` or `$HOME`?
+Implicit path discovery frequently splits memories across repositories, worktrees, or host clients by accident. Requiring an explicit absolute `--root` or `BERNARD_MEM_MEMORY_ROOT` guarantees every client reads and writes the exact single source of truth you intend.
+
+### How can read-only subagents contribute discoveries without write permissions?
+When launched with `--read-only`, subagents receive `prompts/readonly.md` and can only browse/read memory. They attach high-value knowledge or tool candidates to the end of their report so the write-capable primary agent can review and persist them safely.
+
+---
+
+## Related Projects
+
+- **[Bernard](https://github.com/alexivy/Bernard)** — Single-entry long-lived personal AI assistant built on Pi and multi-executor branches, powered by `Bernard-mem` as its `core/bernard-mem` shared memory submodule.
